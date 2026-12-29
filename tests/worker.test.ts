@@ -99,7 +99,7 @@ describe("worker - files sent while Claude is busy", () => {
   });
 
   it("survive a cancelled request that finishes late", async () => {
-    const slow = setup({ abortDelayMs: 50 });
+    const slow = setup({ interruptDelayMs: 50 });
     await slow.document("old.txt");
     const first = await slow.sdk.started(1);
     await slow.command("/cancel");
@@ -154,5 +154,59 @@ describe("worker - approval buttons", () => {
 
   it("say which tool Always Allow covers otherwise", async () => {
     assert.ok((await labelsFor("Edit", { file_path: "a.ts" })).includes("Always Allow Edit"));
+  });
+});
+
+describe("worker - background updates", () => {
+  it("are sent to the chat", async () => {
+    await env.message({ text: "check the site every minute" });
+    (await env.sdk.started(1)).finish("scheduled");
+    await until(() => env.texts().some((t) => / tokens \|/.test(t)), "the reply");
+    env.sdk.sessions[0].backgroundTurn("The site is **down**");
+    await until(() => env.texts().some((t) => t.includes("The site is <b>down</b>")), "the update");
+    assert.ok(env.texts().some((t) => t.includes("Background update")));
+  });
+
+  it("don't end up in the reply to a message sent meanwhile", async () => {
+    await env.message({ text: "one" });
+    (await env.sdk.started(1)).finish("first");
+    await until(() => !env.bridge.isProcessing(OWNER), "the first reply");
+    await env.message({ text: "two" });
+    const call = await env.sdk.started(2);
+    call.session.backgroundTurn("CRON FIRED");
+    call.stream("the answer");
+    call.finish("the answer");
+    await until(() => env.texts().includes("the answer"), "the clean answer");
+  });
+});
+
+describe("worker - /model", () => {
+  it("lists current models and keeps the conversation when switching", async () => {
+    await env.message({ text: "hi" });
+    (await env.sdk.started(1)).finish();
+    await until(() => !env.bridge.isProcessing(OWNER), "the reply");
+    await env.command("/model");
+    await until(() => env.buttons().some((b) => b.text === "Opus 9"), "the model buttons");
+    await env.press("model:opus");
+    assert.equal(env.bridge.getModel(OWNER), "opus");
+    assert.equal(env.bridge.getSessionId(OWNER), "session-1");
+  });
+
+  it("accepts a model that is not on the buttons", async () => {
+    await env.command("/model claude-opus-4-8");
+    assert.equal(env.bridge.getModel(OWNER), "claude-opus-4-8");
+  });
+});
+
+describe("worker - /new", () => {
+  it("says when it stopped something running in the background", async () => {
+    await env.message({ text: "start the server" });
+    const call = await env.sdk.started(1);
+    call.session.emit({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "a" }] });
+    call.finish();
+    await until(() => !env.bridge.isProcessing(OWNER), "the reply");
+    await env.command("/new");
+    await until(() => env.texts().some((t) => /1 background task/.test(t)), "the notice");
+    assert.equal(call.session.closed, true);
   });
 });

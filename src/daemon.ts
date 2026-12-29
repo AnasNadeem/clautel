@@ -25,7 +25,7 @@ let licenseTimer: NodeJS.Timeout | null = null;
 
 const WORKER_COMMANDS = [
   { command: "new",        description: "Start a fresh session" },
-  { command: "model",      description: "Switch Claude model (Opus / Sonnet / Haiku)" },
+  { command: "model",      description: "Switch Claude model" },
   { command: "cost",       description: "Show token usage for this session" },
   { command: "session",    description: "Get session ID to resume in CLI" },
   { command: "resume",     description: "Resume a CLI session in Telegram" },
@@ -152,7 +152,7 @@ async function main() {
       onAskUser: async () => ({}),
       onPlanApproval: async () => true,
       onSessionReset: () => {},
-    }, { permissionMode: "bypassPermissions", maxTurns: 25, isolated: true });
+    }, { maxTurns: 25, isolated: true });
   });
 
   // Detect Claude plan

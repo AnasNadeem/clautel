@@ -38,55 +38,161 @@ type CanUseTool = (
   options: { signal: AbortSignal }
 ) => Promise<{ behavior: "allow" | "deny" }>;
 
+interface UserMessage {
+  uuid?: string;
+  message: { content: string };
+}
+
+/** One Claude process, as the SDK's query() would start it. */
+export interface FakeSession {
+  options: Record<string, unknown> & { canUseTool: CanUseTool };
+  id: string;
+  model: string | undefined;
+  interrupts: number;
+  closed: boolean;
+  /** Send any message from Claude. */
+  emit: (message: Record<string, unknown>) => void;
+  /** A turn nobody asked for: a cron job fired or a background task finished. */
+  backgroundTurn: (text: string) => void;
+  /** End the process as if it had crashed. */
+  crash: (message: string) => void;
+}
+
+/** One message from the user, and how Claude answers it. */
 export interface FakeCall {
   prompt: string;
-  options: Record<string, unknown> & { canUseTool: CanUseTool };
-  sessionId: string;
-  /** Finish this query with a successful result. */
-  finish: (text?: string) => void;
-  /** Finish this query with an error result. */
+  uuid: string;
+  options: FakeSession["options"];
+  session: FakeSession;
+  stream: (text: string) => void;
+  /** Answer successfully. */
+  finish: (text?: string, extra?: Record<string, unknown>) => void;
+  /** Answer with an error result. */
   fail: (message: string) => void;
 }
 
 /**
- * Stand-in for the SDK's query(): records each call and ends it on demand.
- * `abortDelayMs` makes aborted queries linger, as a real subprocess does.
+ * Stand-in for the SDK's query(). Records sessions and messages, and answers on
+ * demand. `interruptDelayMs` makes an interrupted turn linger, as a real one does.
  */
-export function fakeQuery({ abortDelayMs = 0 } = {}) {
+export function fakeQuery({ interruptDelayMs = 0, setModelDelayMs = 0, unknownSessions = [] as string[] } = {}) {
+  const sessions: FakeSession[] = [];
   const calls: FakeCall[] = [];
 
-  const query = ({ prompt, options }: { prompt: string; options: FakeCall["options"] }) => {
-    let end!: (result: Record<string, unknown>) => void;
-    const ended = new Promise<Record<string, unknown>>((resolve) => (end = resolve));
-    const sessionId = (options.resume as string) ?? `session-${calls.length + 1}`;
-    const abortController = options.abortController as AbortController;
-    abortController.signal.addEventListener("abort", () => {
-      setTimeout(() => end({ type: "aborted" }), abortDelayMs);
-    });
+  const query = ({ prompt, options }: { prompt: string | AsyncIterable<UserMessage>; options: FakeSession["options"] }) => {
+    const out: Array<Record<string, unknown> | Error | null> = [];
+    let wake: (() => void) | undefined;
+    const push = (item: Record<string, unknown> | Error | null) => {
+      out.push(item);
+      wake?.();
+    };
+    const running: string[] = [];
 
-    calls.push({
-      prompt,
+    const session: FakeSession = {
       options,
-      sessionId,
-      finish: (text = "ok") =>
-        end({ type: "result", subtype: "success", result: text, num_turns: 1, duration_ms: 1, usage: { input_tokens: 10, output_tokens: 5 } }),
-      fail: (message) => end({ type: "result", subtype: "error_during_execution", errors: [message] }),
-    });
+      id: (options.resume as string) ?? `session-${sessions.length + 1}`,
+      model: options.model as string | undefined,
+      interrupts: 0,
+      closed: false,
+      emit: push,
+      backgroundTurn: (text) => {
+        push({ type: "system", subtype: "init", session_id: session.id });
+        push(streamed(text));
+        push({ type: "result", subtype: "success", result: text, num_turns: 1, duration_ms: 1, usage: {} });
+      },
+      crash: (message) => push(new Error(message)),
+    };
+    sessions.push(session);
 
-    return (async function* () {
-      yield { type: "system", subtype: "init", session_id: sessionId };
-      yield await ended;
+    const close = () => {
+      session.closed = true;
+      push(null);
+    };
+    (options.abortController as AbortController | undefined)?.signal.addEventListener("abort", close);
+
+    const receive = ({ uuid = "", message }: UserMessage) => {
+      if (unknownSessions.includes(options.resume as string)) {
+        const error = `No conversation found with session ID: ${options.resume}`;
+        push({ type: "result", subtype: "error_during_execution", is_error: true, errors: [error] });
+        push(new Error(`Claude Code returned an error result: ${error}`));
+        return;
+      }
+      running.push(uuid);
+      push({ type: "system", subtype: "init", session_id: session.id });
+      const end = (result: Record<string, unknown>) => {
+        const at = running.indexOf(uuid);
+        if (at === -1) return; // already interrupted
+        running.splice(at, 1);
+        push({ type: "result", user_message_uuids: uuid ? [uuid] : undefined, num_turns: 1, duration_ms: 1, ...result });
+      };
+      calls.push({
+        prompt: message.content,
+        uuid,
+        options,
+        session,
+        stream: (text) => push(streamed(text)),
+        finish: (text = "ok", extra = {}) =>
+          end({ subtype: "success", result: text, usage: { input_tokens: 10, output_tokens: 5 }, ...extra }),
+        fail: (error) => end({ subtype: "error_during_execution", is_error: true, errors: [error] }),
+      });
+    };
+
+    void (async () => {
+      if (typeof prompt === "string") receive({ message: { content: prompt } });
+      else for await (const message of prompt) receive(message);
     })();
+
+    const messages = (async function* () {
+      try {
+        while (true) {
+          while (out.length > 0) {
+            const item = out.shift()!;
+            if (item === null) return;
+            if (item instanceof Error) throw item;
+            yield item;
+          }
+          await new Promise<void>((resolve) => (wake = resolve));
+        }
+      } finally {
+        session.closed = true;
+      }
+    })();
+
+    return Object.assign(messages, {
+      close,
+      interrupt: async () => {
+        session.interrupts++;
+        const uuid = running[0];
+        setTimeout(() => {
+          const at = running.indexOf(uuid);
+          if (at === -1) return;
+          running.splice(at, 1);
+          push({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["interrupted"], user_message_uuids: [uuid] });
+        }, interruptDelayMs).unref();
+      },
+      setModel: async (model?: string) => {
+        await new Promise((resolve) => setTimeout(resolve, setModelDelayMs));
+        session.model = model;
+      },
+      supportedModels: async () => [
+        { value: "default", displayName: "Default (recommended)", description: "" },
+        { value: "opus", displayName: "Opus 9", description: "" },
+        { value: "claude-opus-4-6", displayName: "Opus 4.6", description: "" },
+      ],
+    });
   };
 
-  /** Resolves once at least `count` queries have started. */
+  /** Resolves once at least `count` user messages have reached Claude. */
   const started = async (count: number): Promise<FakeCall> => {
-    await until(() => calls.length >= count, `query #${count} to start`);
+    await until(() => calls.length >= count, `message #${count} to reach Claude`);
     return calls[count - 1];
   };
 
-  // The bridge only uses the async-iterable part of the SDK's Query object.
-  return { query: query as never, calls, started };
+  return { query: query as never, calls, sessions, started };
+}
+
+function streamed(text: string): Record<string, unknown> {
+  return { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } };
 }
 
 export async function until(condition: () => boolean, what: string): Promise<void> {

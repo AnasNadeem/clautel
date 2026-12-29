@@ -1,13 +1,20 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { query, listSessions, getSessionInfo, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, PermissionResult, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
-import { logTool, logApproval, logStatus } from "./log.js";
+import { claudeEnv } from "./env.js";
+import { logTool, logApproval } from "./log.js";
 import { checkLicenseForQuery } from "./license.js";
+import { LiveSession } from "./session.js";
+import { TurnReporter, formatToolStatus, toolDetail, toolStatusDetail } from "./turn.js";
 
 const COOLDOWN_MS = 2000;
-const THINKING_ROTATE_MS = 2000;
+const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // an idle Claude process holds about 170 MB
+const INTERRUPT_TIMEOUT_MS = 5000;
+const MODEL_LIST_TIMEOUT_MS = 15_000;
+const OWN_WRITES_MS = 2000; // Claude may still write to the session file just after a turn
 
 const AUTO_APPROVE_TOOLS = [
   "Read",
@@ -15,12 +22,12 @@ const AUTO_APPROVE_TOOLS = [
   "Grep",
   "WebSearch",
   "WebFetch",
+  "Agent",
   "Task",
   "TaskCreate",
   "TaskUpdate",
   "TaskList",
   "TaskGet",
-  "TaskOutput",
   "TaskStop",
 ];
 
@@ -31,6 +38,8 @@ export interface TokenUsage {
   cacheReadTokens: number;
 }
 
+const NO_TOKENS: TokenUsage = { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
+
 export interface AskUserQuestion {
   question: string;
   header: string;
@@ -38,15 +47,16 @@ export interface AskUserQuestion {
   multiSelect: boolean;
 }
 
+export type Approval = "allow" | "always" | "deny";
+
 export interface SendCallbacks {
   onStreamChunk: (text: string) => void;
+  /** Drop the text streamed so far: it belonged to a background turn. */
+  onStreamReset?: () => void;
   onStatusUpdate: (status: string) => void;
-  onToolApproval: (
-    toolName: string,
-    input: Record<string, unknown>
-  ) => Promise<"allow" | "always" | "deny">;
+  onToolApproval: (toolName: string, input: Record<string, unknown>) => Promise<Approval>;
   onAskUser: (questions: AskUserQuestion[]) => Promise<Record<string, string>>;
-  onPlanApproval: (planFileContent?: string) => Promise<boolean>;
+  onPlanApproval: (plan?: string) => Promise<boolean>;
   onResult: (result: {
     text: string;
     usage: TokenUsage;
@@ -57,108 +67,46 @@ export interface SendCallbacks {
   onSessionReset?: () => void;
 }
 
+/** For turns Claude starts by itself, when a cron job fires or a background task ends. */
+export interface BackgroundCallbacks {
+  onResult: (chatId: number, text: string) => void;
+  onToolApproval: (chatId: number, toolName: string, input: Record<string, unknown>) => Promise<Approval>;
+  onAskUser: (chatId: number, questions: AskUserQuestion[]) => Promise<Record<string, string>>;
+  onPlanApproval: (chatId: number, plan?: string) => Promise<boolean>;
+}
+
 export interface SendOptions {
-  permissionMode?: "default" | "bypassPermissions";
   maxTurns?: number;
   /**
-   * Run in a session of its own (scheduled tasks). The chat's session, token
-   * count and busy state are left alone, so the user can keep chatting.
+   * Run in a session of its own, without asking for approval (scheduled tasks).
+   * The chat's session, token count and busy state are left alone, so the user
+   * can keep chatting.
    */
   isolated?: boolean;
 }
 
-export const AVAILABLE_MODELS = [
-  { id: "claude-opus-4-6", label: "Opus 4.6" },
-  { id: "claude-sonnet-4-6", label: "Sonnet 4.6" },
-  { id: "claude-haiku-4-5-20251001", label: "Haiku 4.5" },
-] as const;
+export interface ModelChoice {
+  id: string;
+  label: string;
+}
 
-const DEFAULT_MODEL = AVAILABLE_MODELS[0].id;
+/** Whatever Claude Code itself would use, including the user's own setting. */
+export const DEFAULT_MODEL = "default";
 
-// Claude Code-style spinner words shown during thinking
-const THINKING_WORDS = [
-  "Thinking...",
-  "Reasoning...",
-  "Analyzing...",
-  "Contemplating...",
-  "Processing...",
-  "Investigating...",
-  "Considering...",
-  "Evaluating...",
-  "Synthesizing...",
-  "Formulating...",
-  "Pondering...",
-  "Deliberating...",
-  "Examining...",
-  "Deciphering...",
+// Used when the SDK can't tell us. These names always point to the current model.
+const FALLBACK_MODELS: ModelChoice[] = [
+  { id: DEFAULT_MODEL, label: "Default" },
+  { id: "opus", label: "Opus" },
+  { id: "sonnet", label: "Sonnet" },
+  { id: "haiku", label: "Haiku" },
 ];
 
-function formatToolStatus(toolName: string, detail?: string): string {
-  const toolVerbs: Record<string, string> = {
-    Read: "Reading",
-    Bash: "Running",
-    Edit: "Editing",
-    MultiEdit: "Editing",
-    Write: "Writing",
-    Glob: "Searching files",
-    Grep: "Searching code",
-    WebSearch: "Searching",
-    WebFetch: "Fetching",
-    Task: "Running agent",
-    TodoWrite: "Updating tasks",
-    NotebookEdit: "Editing notebook",
-    EnterPlanMode: "Planning",
-    ExitPlanMode: "Finalizing plan",
-  };
-  const verb = toolVerbs[toolName] || `Using ${toolName}`;
-  return detail ? `${verb}: ${detail}` : `${verb}...`;
-}
-
-// Full path/detail for terminal logs
-function toolDetail(toolName: string, input: Record<string, unknown>): string {
-  switch (toolName) {
-    case "Read":
-    case "Write":
-    case "Edit":
-      return String(input.file_path || "");
-    case "Bash":
-      return String(input.command || "").slice(0, 80);
-    case "Glob":
-      return String(input.pattern || "");
-    case "Grep":
-      return String(input.pattern || "");
-    default:
-      return "";
-  }
-}
-
-// Short detail for Telegram status (filename only, truncated commands)
-function toolStatusDetail(toolName: string, input: Record<string, unknown>): string {
-  switch (toolName) {
-    case "Read":
-    case "Write":
-    case "Edit":
-    case "MultiEdit":
-      return path.basename(String(input.file_path || ""));
-    case "NotebookEdit":
-      return path.basename(String(input.notebook_path || ""));
-    case "Bash":
-      return String(input.command || "").slice(0, 60);
-    case "Glob":
-      return String(input.pattern || "");
-    case "Grep":
-      return `"${String(input.pattern || "").slice(0, 40)}"`;
-    case "WebSearch":
-      return `"${String(input.query || "").slice(0, 40)}"`;
-    case "WebFetch":
-      return String(input.url || "").slice(0, 50);
-    default:
-      return "";
-  }
-}
-
-// Claude Code cuts session folder names at this length and appends a hash
-const MAX_PROJECT_KEY_LENGTH = 200;
+// Clautel 2.x offered these three. Whoever picked "Opus" gets the current Opus.
+const RENAMED_MODELS: Record<string, string> = {
+  "claude-opus-4-6": "opus",
+  "claude-sonnet-4-6": "sonnet",
+  "claude-haiku-4-5-20251001": "haiku",
+};
 
 /**
  * What "Always Allow" remembers. For Bash that is the exact command: allowing
@@ -166,6 +114,34 @@ const MAX_PROJECT_KEY_LENGTH = 200;
  */
 function approvalKey(toolName: string, input: Record<string, unknown>): string {
   return toolName === "Bash" ? `Bash:${String(input.command ?? "")}` : toolName;
+}
+
+/** Wait for the user, but give up when Claude no longer needs the answer. */
+function unlessAborted<T>(answer: Promise<T>, signal: AbortSignal, fallback: T): Promise<T> {
+  if (signal.aborted) return Promise.resolve(fallback);
+  return Promise.race([
+    answer,
+    new Promise<T>((resolve) => signal.addEventListener("abort", () => resolve(fallback), { once: true })),
+  ]);
+}
+
+function isMissingSession(result: SDKResultMessage): boolean {
+  return result.subtype !== "success" && !!result.errors?.some((e) => e.includes("No conversation found"));
+}
+
+/** The text of a message, without tool calls, tool results and thinking. */
+function messageText(message: unknown): string {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+}
+
+/** A message being answered: from the user, or from a schedule. */
+interface ActiveTurn {
+  callbacks: SendCallbacks;
+  reporter: TurnReporter;
+  abort: AbortController;
 }
 
 interface PersistedState {
@@ -177,21 +153,25 @@ interface PersistedState {
 export class ClaudeBridge {
   readonly workingDir: string;
   readonly botId: number;
+  idleTimeoutMs = IDLE_TIMEOUT_MS;
+  interruptTimeoutMs = INTERRUPT_TIMEOUT_MS;
+
   private readonly tag: string;
   private readonly stateFile: string;
+  private readonly env = claudeEnv();
 
   private sessions = new Map<number, string>();
   private sessionTokens = new Map<number, TokenUsage>();
-  private activeAborts = new Map<number, AbortController>();
+  private live = new Map<number, LiveSession>();
+  private activeTurns = new Map<number, ActiveTurn>();
   private scheduledAborts = new Map<number, Set<AbortController>>();
   private selectedModels = new Map<number, string>();
   private lastQueryEnd = new Map<number, number>();
   private lastPrompts = new Map<number, string>();
   private sessionApprovals = new Map<number, Set<string>>(); // see approvalKey()
   private yoloChats = new Set<number>();
-  // Strip CLAUDECODE env var once so SDK subprocesses don't refuse to start
-  // when the daemon is launched from within a Claude Code session.
-  private readonly cleanEnv: Record<string, string | undefined>;
+  private background?: BackgroundCallbacks;
+  private models?: ModelChoice[];
 
   constructor(
     botId: number,
@@ -203,30 +183,6 @@ export class ClaudeBridge {
     this.workingDir = workingDir;
     this.tag = tag;
     this.stateFile = path.join(config.DATA_DIR, `state-${botId}.json`);
-    // Strip CLAUDECODE so SDK subprocesses don't refuse to start,
-    // and strip ANTHROPIC_API_KEY so stale keys from .env files or
-    // shell env don't override the user's working Claude Code CLI auth.
-    // If explicitly configured in our config, re-add it.
-    const { CLAUDECODE: _, ANTHROPIC_API_KEY: __, ...cleanEnv } = process.env;
-    if (config.ANTHROPIC_API_KEY) {
-      cleanEnv.ANTHROPIC_API_KEY = config.ANTHROPIC_API_KEY;
-    }
-    // Forward env vars from Claude Code's settings.json (e.g. ANTHROPIC_BASE_URL
-    // for users behind proxies). Only set if not already in process.env.
-    try {
-      const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
-      if (fs.existsSync(settingsPath)) {
-        const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-        if (settings.env && typeof settings.env === "object") {
-          for (const [key, value] of Object.entries(settings.env)) {
-            if (typeof value === "string" && !cleanEnv[key]) {
-              cleanEnv[key] = value;
-            }
-          }
-        }
-      }
-    } catch {}
-    this.cleanEnv = cleanEnv;
     this.loadState();
   }
 
@@ -236,7 +192,9 @@ export class ClaudeBridge {
       const raw: PersistedState = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"));
       for (const [k, v] of Object.entries(raw.sessions || {})) this.sessions.set(Number(k), v);
       for (const [k, v] of Object.entries(raw.sessionTokens || {})) this.sessionTokens.set(Number(k), v);
-      for (const [k, v] of Object.entries(raw.selectedModels || {})) this.selectedModels.set(Number(k), v);
+      for (const [k, v] of Object.entries(raw.selectedModels || {})) {
+        this.selectedModels.set(Number(k), RENAMED_MODELS[v] ?? v);
+      }
     } catch {}
   }
 
@@ -252,15 +210,25 @@ export class ClaudeBridge {
     } catch {}
   }
 
+  setBackgroundCallbacks(callbacks: BackgroundCallbacks): void {
+    this.background = callbacks;
+  }
+
   isProcessing(chatId: number): boolean {
-    return this.activeAborts.has(chatId);
+    return this.activeTurns.has(chatId);
   }
 
   getSessionTokens(chatId: number): TokenUsage {
-    return this.sessionTokens.get(chatId) || { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
+    return this.sessionTokens.get(chatId) ?? NO_TOKENS;
+  }
+
+  /** How many processes and agents Claude has running in the background. */
+  backgroundTaskCount(chatId: number): number {
+    return this.live.get(chatId)?.backgroundTaskCount ?? 0;
   }
 
   clearSession(chatId: number): void {
+    this.live.get(chatId)?.close();
     this.sessions.delete(chatId);
     this.sessionTokens.delete(chatId);
     this.sessionApprovals.delete(chatId);
@@ -280,14 +248,51 @@ export class ClaudeBridge {
     return this.yoloChats.has(chatId);
   }
 
+  /** Takes effect with the next message. The conversation carries on. */
   setModel(chatId: number, modelId: string): void {
     this.selectedModels.set(chatId, modelId);
-    this.sessions.delete(chatId);
     this.saveState();
   }
 
   getModel(chatId: number): string {
-    return this.selectedModels.get(chatId) || DEFAULT_MODEL;
+    return this.selectedModels.get(chatId) ?? DEFAULT_MODEL;
+  }
+
+  private modelOption(chatId: number): string | undefined {
+    const model = this.getModel(chatId);
+    return model === DEFAULT_MODEL ? undefined : model;
+  }
+
+  /** The current models this user can choose from. */
+  async listModels(): Promise<ModelChoice[]> {
+    if (this.models) return this.models;
+
+    const idle = (async function* () {
+      await new Promise(() => {}); // never sends anything
+    })() as AsyncIterable<never>;
+    const q = this.runQuery({
+      prompt: idle,
+      options: { env: this.env, cwd: this.workingDir, settingSources: ["user"], persistSession: false },
+    });
+    try {
+      const offered = await Promise.race([
+        q.supportedModels(),
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("timed out")), MODEL_LIST_TIMEOUT_MS).unref();
+        }),
+      ]);
+      // The SDK also lists older versions, by full ID. Short names are the current models.
+      const current = offered.filter((m) => !m.value.startsWith("claude-"));
+      const models = (current.length > 1 ? current : offered)
+        .filter((m) => m.value.length <= 50) // has to fit in a Telegram button
+        .map((m) => ({ id: m.value, label: m.displayName }));
+      if (models.length > 0) this.models = models;
+    } catch (err) {
+      console.error(`[${this.tag}] Could not list models:`, (err as Error).message);
+    } finally {
+      q.close();
+    }
+    return this.models ?? FALLBACK_MODELS;
   }
 
   getSessionId(chatId: number): string | undefined {
@@ -295,147 +300,44 @@ export class ClaudeBridge {
   }
 
   setSessionId(chatId: number, sessionId: string): void {
+    this.live.get(chatId)?.close();
     this.sessions.set(chatId, sessionId);
     this.sessionTokens.delete(chatId);
     this.sessionApprovals.delete(chatId);
     this.saveState();
   }
 
-  /** The folder where Claude Code keeps this project's sessions. */
-  getProjectSessionsDir(): string {
-    const configDir = this.cleanEnv.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
-    const projectsDir = path.join(configDir, "projects");
-
-    // Claude Code names the folder after the real path, with every character
-    // that isn't a letter or digit replaced by "-".
-    let realDir = this.workingDir;
-    try {
-      realDir = fs.realpathSync(this.workingDir);
-    } catch {}
-    const projectKey = realDir.normalize("NFC").replace(/[^a-zA-Z0-9]/g, "-");
-    if (projectKey.length <= MAX_PROJECT_KEY_LENGTH) return path.join(projectsDir, projectKey);
-
-    // The hash differs between the CLI and the SDK, so match on the part before it.
-    const prefix = `${projectKey.slice(0, MAX_PROJECT_KEY_LENGTH)}-`;
-    try {
-      const match = fs.readdirSync(projectsDir).find((name) => name.startsWith(prefix));
-      if (match) return path.join(projectsDir, match);
-    } catch {}
-    return path.join(projectsDir, prefix);
+  async hasSession(sessionId: string): Promise<boolean> {
+    return (await getSessionInfo(sessionId, { dir: this.workingDir })) !== undefined;
   }
 
-  listRecentSessions(limit = 10): Array<{ sessionId: string; modifiedAt: Date; promptPreview: string }> {
-    const dir = this.getProjectSessionsDir();
-    if (!fs.existsSync(dir)) return [];
-
-    const files = fs.readdirSync(dir)
-      .filter((f) => f.endsWith(".jsonl"))
-      .map((f) => {
-        const fullPath = path.join(dir, f);
-        const stat = fs.statSync(fullPath);
-        return { name: f, fullPath, mtime: stat.mtimeMs };
-      })
-      .sort((a, b) => b.mtime - a.mtime)
-      .slice(0, limit);
-
-    return files.map(({ name, fullPath, mtime }) => {
-      const sessionId = name.replace(/\.jsonl$/, "");
-      let promptPreview = "(no preview)";
-
-      try {
-        const fd = fs.openSync(fullPath, "r");
-        const buf = Buffer.alloc(8192);
-        const bytesRead = fs.readSync(fd, buf, 0, 8192, 0);
-        fs.closeSync(fd);
-
-        const chunk = buf.toString("utf-8", 0, bytesRead);
-        const lines = chunk.split("\n");
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const entry = JSON.parse(line);
-            if (entry.type === "user" && entry.sessionId === sessionId) {
-              const content = entry.message?.content;
-              let text = "";
-              if (typeof content === "string") {
-                text = content;
-              } else if (Array.isArray(content)) {
-                const textBlock = content.find((b: Record<string, unknown>) => b.type === "text");
-                if (textBlock) text = String(textBlock.text || "");
-              }
-              if (text) {
-                promptPreview = text.length > 80 ? text.slice(0, 80) + "..." : text;
-                break;
-              }
-            }
-          } catch {}
-        }
-      } catch {}
-
-      return { sessionId, modifiedAt: new Date(mtime), promptPreview };
-    });
+  async listRecentSessions(limit = 10): Promise<Array<{ sessionId: string; modifiedAt: Date; promptPreview: string }>> {
+    const sessions = await listSessions({ dir: this.workingDir, limit, includeWorktrees: false });
+    return sessions.map((s) => ({
+      sessionId: s.sessionId,
+      modifiedAt: new Date(s.lastModified),
+      promptPreview: s.summary.length > 80 ? s.summary.slice(0, 80) + "..." : s.summary || "(no preview)",
+    }));
   }
 
-  getSessionHistory(sessionId: string, limit = 10): Array<{ role: "user" | "assistant"; text: string; timestamp: string }> {
-    try {
-      const filePath = path.join(this.getProjectSessionsDir(), `${sessionId}.jsonl`);
-      if (!fs.existsSync(filePath)) return [];
-
-      const raw = fs.readFileSync(filePath, "utf-8");
-      const entries: Array<{ role: "user" | "assistant"; text: string; timestamp: string }> = [];
-
-      for (const line of raw.split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const entry = JSON.parse(line);
-          if (entry.type !== "user" && entry.type !== "assistant") continue;
-
-          const content = entry.message?.content;
-          let text = "";
-
-          if (entry.type === "user") {
-            if (typeof content === "string") {
-              text = content;
-            } else if (Array.isArray(content)) {
-              const textBlock = content.find((b: Record<string, unknown>) => b.type === "text");
-              if (textBlock) text = String(textBlock.text || "");
-            }
-          } else {
-            // assistant — extract only text blocks, skip thinking/tool_use
-            if (Array.isArray(content)) {
-              const texts = content
-                .filter((b: Record<string, unknown>) => b.type === "text")
-                .map((b: Record<string, unknown>) => String(b.text || ""));
-              text = texts.join("\n");
-            }
-          }
-
-          if (!text.trim()) continue;
-
-          const truncated = text.length > 500 ? text.slice(0, 500) + "..." : text;
-          entries.push({
-            role: entry.type as "user" | "assistant",
-            text: truncated,
-            timestamp: entry.timestamp || "",
-          });
-        } catch {}
-      }
-
-      return entries.slice(-limit);
-    } catch {
-      return [];
+  async getSessionHistory(sessionId: string, limit = 10): Promise<Array<{ role: "user" | "assistant"; text: string }>> {
+    const messages = await getSessionMessages(sessionId, { dir: this.workingDir });
+    const entries: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (const { type, message } of messages) {
+      const text = messageText(message);
+      if (type === "system" || !text.trim()) continue;
+      entries.push({ role: type, text: text.length > 500 ? text.slice(0, 500) + "..." : text });
     }
+    return entries.slice(-limit);
   }
 
+  /** Stop the current reply. Background processes and the conversation are kept. */
   cancelQuery(chatId: number): boolean {
-    const controller = this.activeAborts.get(chatId);
-    if (controller) {
-      controller.abort();
-      this.activeAborts.delete(chatId);
-      return true;
-    }
-    return false;
+    const turn = this.activeTurns.get(chatId);
+    if (!turn) return this.live.get(chatId)?.interruptBackgroundTurn() ?? false;
+    turn.abort.abort();
+    this.activeTurns.delete(chatId);
+    return true;
   }
 
   /** Stop this chat's scheduled tasks that are running now. Returns how many. */
@@ -461,11 +363,10 @@ export class ClaudeBridge {
     return this.lastPrompts.get(chatId);
   }
 
+  /** Stop everything, including what Claude runs in the background. */
   abortAll(): void {
-    for (const [, controller] of this.activeAborts) {
-      controller.abort();
-    }
-    this.activeAborts.clear();
+    for (const session of [...this.live.values()]) session.close();
+    this.activeTurns.clear();
     for (const chatId of [...this.scheduledAborts.keys()]) this.cancelScheduledRuns(chatId);
   }
 
@@ -502,294 +403,250 @@ export class ClaudeBridge {
     chatId: number,
     prompt: string,
     callbacks: SendCallbacks,
-    { permissionMode = "default", maxTurns, isolated = false }: SendOptions = {}
+    { maxTurns, isolated = false }: SendOptions = {}
   ): Promise<void> {
     // Secondary anti-bypass license check
     if (!checkLicenseForQuery().allowed) throw new Error("License required");
 
-    const abortController = new AbortController();
+    const turn: ActiveTurn = {
+      callbacks,
+      reporter: new TurnReporter(callbacks, this.tag),
+      abort: new AbortController(),
+    };
     if (isolated) {
       const running = this.scheduledAborts.get(chatId) ?? new Set();
-      this.scheduledAborts.set(chatId, running.add(abortController));
+      this.scheduledAborts.set(chatId, running.add(turn.abort));
     } else {
-      this.activeAborts.set(chatId, abortController);
+      this.activeTurns.set(chatId, turn);
     }
 
-    const sessionId = isolated ? undefined : this.sessions.get(chatId);
-    let hasStreamedText = false;
-
-    let wordIdx = Math.floor(Math.random() * THINKING_WORDS.length);
-    const thinkingInterval = setInterval(() => {
-      if (hasStreamedText || abortController.signal.aborted) {
-        clearInterval(thinkingInterval);
-        return;
-      }
-      wordIdx = (wordIdx + 1) % THINKING_WORDS.length;
-      const word = THINKING_WORDS[wordIdx];
-      callbacks.onStatusUpdate(word);
-      logStatus(word, this.tag);
-    }, THINKING_ROTATE_MS);
-
     try {
-      const model = this.selectedModels.get(chatId) || DEFAULT_MODEL;
-
-      let lastWrittenFilePath: string | null = null;
-
-      const q = this.runQuery({
-        prompt,
-        options: {
-          env: this.cleanEnv,
-          cwd: this.workingDir,
-          model,
-          includePartialMessages: true,
-          permissionMode,
-          // Without this the SDK sends a minimal prompt instead of Claude Code's
-          systemPrompt: { type: "preset", preset: "claude_code" },
-          settingSources: ['user', 'project', 'local'],
-          ...(maxTurns ? { maxTurns } : {}),
-          ...(sessionId ? { resume: sessionId } : {}),
-          abortController,
-          canUseTool: async (toolName, input, { signal }) => {
-            // Stop thinking words — tool status is more informative
-            clearInterval(thinkingInterval);
-
-            const inp = input as Record<string, unknown>;
-            const detail = toolDetail(toolName, inp);
-            const statusDetail = toolStatusDetail(toolName, inp) || undefined;
-
-            // Interactive: relay questions to user and collect answers
-            if (toolName === "AskUserQuestion") {
-              logTool(toolName, "", this.tag);
-              callbacks.onStatusUpdate("Asking user...");
-              try {
-                const questions = (inp.questions || []) as AskUserQuestion[];
-                const answers = await Promise.race([
-                  callbacks.onAskUser(questions),
-                  new Promise<Record<string, string>>((_, reject) => {
-                    if (signal.aborted) { reject(new Error("aborted")); return; }
-                    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-                  }),
-                ]);
-                return { behavior: "allow" as const, updatedInput: { ...inp, answers } };
-              } catch {
-                return { behavior: "deny" as const, message: "User did not answer (cancelled or timed out)" };
-              }
-            }
-
-            // Track the last file written (used to capture plan content)
-            if (toolName === "Write") {
-              const filePath = inp.file_path;
-              if (typeof filePath === "string") {
-                lastWrittenFilePath = filePath;
-              }
-            }
-
-            // Interactive: show plan and get approval before proceeding
-            if (toolName === "ExitPlanMode") {
-              logTool(toolName, "", this.tag);
-              callbacks.onStatusUpdate("Waiting for plan approval...");
-              let planFileContent: string | undefined;
-
-              // Method 1: Read from tracked Write tool path (stream events or canUseTool)
-              if (lastWrittenFilePath) {
-                try {
-                  planFileContent = fs.readFileSync(lastWrittenFilePath, "utf-8");
-                } catch {}
-              }
-
-              // Method 2: Find most recent plan file in ~/.claude/plans/
-              if (!planFileContent) {
-                try {
-                  const plansDir = path.join(os.homedir(), ".claude", "plans");
-                  if (fs.existsSync(plansDir)) {
-                    const now = Date.now();
-                    const files = fs.readdirSync(plansDir)
-                      .filter(f => f.endsWith(".md"))
-                      .map(f => ({ name: f, mtime: fs.statSync(path.join(plansDir, f)).mtimeMs }))
-                      .filter(f => now - f.mtime < 5 * 60 * 1000) // written in last 5 min
-                      .sort((a, b) => b.mtime - a.mtime);
-                    if (files.length > 0) {
-                      planFileContent = fs.readFileSync(path.join(plansDir, files[0].name), "utf-8");
-                    }
-                  }
-                } catch {}
-              }
-              const approved = await Promise.race([
-                callbacks.onPlanApproval(planFileContent),
-                new Promise<boolean>((resolve) => {
-                  if (signal.aborted) { resolve(false); return; }
-                  signal.addEventListener("abort", () => resolve(false), { once: true });
-                }),
-              ]);
-              if (approved) {
-                return { behavior: "allow" as const, updatedInput: input };
-              }
-              return { behavior: "deny" as const, message: "User rejected the plan via Telegram" };
-            }
-
-            if (AUTO_APPROVE_TOOLS.includes(toolName)) {
-              logTool(toolName, detail, this.tag);
-              callbacks.onStatusUpdate(formatToolStatus(toolName, statusDetail));
-              return { behavior: "allow" as const, updatedInput: input };
-            }
-
-            // Check if user already approved this for the session
-            const approval = approvalKey(toolName, inp);
-            if (this.sessionApprovals.get(chatId)?.has(approval)) {
-              logTool(`${toolName} (session-approved)`, detail, this.tag);
-              callbacks.onStatusUpdate(formatToolStatus(toolName, statusDetail));
-              return { behavior: "allow" as const, updatedInput: input };
-            }
-
-            logTool(`${toolName} (awaiting approval)`, detail, this.tag);
-            callbacks.onStatusUpdate("Waiting for approval...");
-
-            const result = await Promise.race([
-              callbacks.onToolApproval(toolName, inp),
-              new Promise<"deny">((resolve) => {
-                if (signal.aborted) {
-                  resolve("deny");
-                  return;
-                }
-                signal.addEventListener("abort", () => resolve("deny"), {
-                  once: true,
-                });
-              }),
-            ]);
-
-            if (result === "always") {
-              if (!this.sessionApprovals.has(chatId)) {
-                this.sessionApprovals.set(chatId, new Set());
-              }
-              this.sessionApprovals.get(chatId)!.add(approval);
-            }
-
-            logApproval(toolName, result, this.tag);
-
-            if (result === "allow" || result === "always") {
-              return { behavior: "allow" as const, updatedInput: input };
-            }
-            return {
-              behavior: "deny" as const,
-              message: "User denied this action via Telegram",
-            };
-          },
-        },
-      });
-
-      // Track tool_use blocks from stream events to capture Write file paths
-      // (canUseTool may not be called for Write in the agent SDK)
-      let streamToolName = "";
-      let streamToolInputJson = "";
-
-      for await (const message of q) {
-        if (abortController.signal.aborted) break;
-
-        if (message.type === "system" && message.subtype === "init") {
-          if (sessionId && message.session_id !== sessionId) {
-            callbacks.onSessionReset?.();
-          }
-          if (!isolated) this.sessions.set(chatId, message.session_id);
-        } else if (message.type === "stream_event") {
-          const event = message.event as Record<string, unknown>;
-          if (event.type === "content_block_start") {
-            const block = event.content_block as Record<string, unknown> | undefined;
-            if (block?.type === "tool_use" && typeof block.name === "string") {
-              streamToolName = block.name;
-              streamToolInputJson = "";
-              const status = formatToolStatus(block.name);
-              callbacks.onStatusUpdate(status);
-              logStatus(status, this.tag);
-            } else if (block?.type === "thinking") {
-              callbacks.onStatusUpdate("Thinking deeply...");
-              logStatus("Thinking deeply...", this.tag);
-            }
-          } else if (event.type === "content_block_delta") {
-            const delta = event.delta as Record<string, unknown> | undefined;
-            if (delta?.type === "text_delta" && typeof delta.text === "string") {
-              if (!hasStreamedText) {
-                hasStreamedText = true;
-                clearInterval(thinkingInterval);
-              }
-              callbacks.onStreamChunk(delta.text);
-            } else if (delta?.type === "input_json_delta" && typeof delta.partial_json === "string") {
-              streamToolInputJson += delta.partial_json;
-            }
-          } else if (event.type === "content_block_stop") {
-            if (streamToolName === "Write" && streamToolInputJson) {
-              try {
-                const parsed = JSON.parse(streamToolInputJson);
-                if (typeof parsed.file_path === "string") {
-                  lastWrittenFilePath = parsed.file_path;
-                }
-              } catch {}
-            }
-            streamToolName = "";
-            streamToolInputJson = "";
-          }
-        } else if (message.type === "result") {
-          clearInterval(thinkingInterval);
-          if (message.subtype === "success") {
-            const msg = message as Record<string, unknown>;
-            const rawUsage = msg.usage as Record<string, number> | undefined;
-            const usage: TokenUsage = {
-              inputTokens: rawUsage?.input_tokens || 0,
-              outputTokens: rawUsage?.output_tokens || 0,
-              cacheCreationTokens: rawUsage?.cache_creation_input_tokens || 0,
-              cacheReadTokens: rawUsage?.cache_read_input_tokens || 0,
-            };
-
-            if (!isolated) {
-              const prev = this.sessionTokens.get(chatId) || { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
-              this.sessionTokens.set(chatId, {
-                inputTokens: prev.inputTokens + usage.inputTokens,
-                outputTokens: prev.outputTokens + usage.outputTokens,
-                cacheCreationTokens: prev.cacheCreationTokens + usage.cacheCreationTokens,
-                cacheReadTokens: prev.cacheReadTokens + usage.cacheReadTokens,
-              });
-              this.saveState();
-            }
-
-            let resultText = msg.result as string || "";
-
-            // Detect Claude API auth failures and provide actionable guidance
-            if (resultText.includes("API Error: 403") || resultText.includes("Failed to authenticate")) {
-              resultText = "Claude Code authentication failed.\n\nTo fix, run these commands on your server:\n1. claude login\n2. clautel stop && clautel start\n\nIf that doesn't work, update Claude Code:\n  npm install -g @anthropic-ai/claude-code@latest";
-            }
-
-            callbacks.onResult({
-              text: resultText,
-              usage,
-              turns: msg.num_turns as number || 0,
-              durationMs: msg.duration_ms as number || 0,
-            });
-          } else {
-            const errors = (message as Record<string, unknown>).errors as string[] | undefined;
-            callbacks.onError(
-              new Error(errors?.join(", ") || "Claude query failed")
-            );
-          }
-          break; // Result is the final message — exit immediately so the bot is ready for new requests
-        }
-      }
+      const result = isolated
+        ? await this.runIsolated(chatId, prompt, turn, maxTurns)
+        : await this.runLive(chatId, prompt, turn);
+      const usage = result && turn.reporter.finish(result);
+      if (usage && !isolated) this.addTokens(chatId, usage);
     } catch (error) {
-      clearInterval(thinkingInterval);
-      if (!abortController.signal.aborted) {
-        callbacks.onError(
-          error instanceof Error ? error : new Error(String(error))
-        );
+      if (!turn.abort.signal.aborted) {
+        callbacks.onError(error instanceof Error ? error : new Error(String(error)));
       }
     } finally {
-      clearInterval(thinkingInterval);
+      turn.reporter.stopSpinner();
       if (isolated) {
         const running = this.scheduledAborts.get(chatId);
-        running?.delete(abortController);
+        running?.delete(turn.abort);
         if (running?.size === 0) this.scheduledAborts.delete(chatId);
       } else {
-        // After /cancel, a newer query may already have taken this slot
-        if (this.activeAborts.get(chatId) === abortController) this.activeAborts.delete(chatId);
+        // After /cancel, a newer message may already have taken this slot
+        if (this.activeTurns.get(chatId) === turn) this.activeTurns.delete(chatId);
         this.lastQueryEnd.set(chatId, Date.now());
       }
     }
+  }
+
+  private addTokens(chatId: number, usage: TokenUsage): void {
+    const total = this.getSessionTokens(chatId);
+    this.sessionTokens.set(chatId, {
+      inputTokens: total.inputTokens + usage.inputTokens,
+      outputTokens: total.outputTokens + usage.outputTokens,
+      cacheCreationTokens: total.cacheCreationTokens + usage.cacheCreationTokens,
+      cacheReadTokens: total.cacheReadTokens + usage.cacheReadTokens,
+    });
+    this.saveState();
+  }
+
+  /** Send a message in the chat's live session. Null means it was cancelled. */
+  private async runLive(chatId: number, prompt: string, turn: ActiveTurn): Promise<SDKResultMessage | null> {
+    const ask = async () => {
+      await this.reloadIfContinuedElsewhere(chatId);
+      const session = this.live.get(chatId) ?? this.startSession(chatId);
+      await session.setModel(this.modelOption(chatId));
+      return session.send(prompt, {
+        signal: turn.abort.signal,
+        onMessage: (message) => turn.reporter.handle(message),
+        onRestart: () => turn.callbacks.onStreamReset?.(),
+      });
+    };
+
+    const result = await ask();
+    if (!result || !isMissingSession(result)) return result;
+
+    // The saved session was deleted: start over
+    this.live.get(chatId)?.close();
+    this.sessions.delete(chatId);
+    turn.callbacks.onSessionReset?.();
+    return ask();
+  }
+
+  /**
+   * A live process doesn't notice when the user continues the same session in
+   * the CLI. If the session file has grown by a message we never saw, end our
+   * process so the next one loads the whole conversation.
+   */
+  private async reloadIfContinuedElsewhere(chatId: number): Promise<void> {
+    const session = this.live.get(chatId);
+    const sessionId = this.sessions.get(chatId);
+    if (!session?.idleSince || !sessionId) return;
+
+    const options = { dir: this.workingDir };
+    const info = await getSessionInfo(sessionId, options);
+    if (!info || info.lastModified <= session.idleSince + OWN_WRITES_MS) return;
+    const last = (await getSessionMessages(sessionId, options)).at(-1);
+    if (!last || session.hasSeen(last.uuid)) return;
+
+    const tasks = session.backgroundTaskCount;
+    session.close();
+    if (tasks > 0) {
+      this.background?.onResult(
+        chatId,
+        `You continued this conversation in the CLI, so Claude reloaded it here. That stopped ${tasks} background task(s).`
+      );
+    }
+  }
+
+  private startSession(chatId: number): LiveSession {
+    const resume = this.sessions.get(chatId);
+    const session: LiveSession = new LiveSession(
+      this.runQuery,
+      {
+        ...this.queryOptions(chatId),
+        ...(resume ? { resume } : {}),
+        canUseTool: (toolName, input, { signal }) => this.decide(chatId, toolName, input, signal, this.activeTurns.get(chatId)),
+      },
+      {
+        onSessionId: (sessionId) => {
+          if (this.sessions.get(chatId) === sessionId) return;
+          this.sessions.set(chatId, sessionId);
+          this.saveState();
+        },
+        onBackgroundResult: (result) => {
+          const text = result.subtype === "success" ? result.result : `Failed: ${result.errors?.join(", ")}`;
+          if (text.trim()) this.background?.onResult(chatId, text);
+        },
+        onEnd: ({ crashed, hadBackgroundWork }) => {
+          if (this.live.get(chatId) === session) this.live.delete(chatId);
+          if (crashed && hadBackgroundWork) {
+            this.background?.onResult(
+              chatId,
+              "Claude's process stopped unexpectedly, along with everything it was running in the background. Your next message continues the conversation."
+            );
+          }
+        },
+      },
+      { idleMs: this.idleTimeoutMs, interruptMs: this.interruptTimeoutMs }
+    );
+    this.live.set(chatId, session);
+    return session;
+  }
+
+  /** Run one prompt in a process and session of its own. */
+  private async runIsolated(
+    chatId: number,
+    prompt: string,
+    turn: ActiveTurn,
+    maxTurns?: number
+  ): Promise<SDKResultMessage | null> {
+    const q = this.runQuery({
+      prompt,
+      options: {
+        ...this.queryOptions(chatId),
+        ...(maxTurns ? { maxTurns } : {}),
+        abortController: turn.abort,
+        canUseTool: (toolName, input, { signal }) => this.decide(chatId, toolName, input, signal, turn, true),
+      },
+    });
+    for await (const message of q) {
+      if (turn.abort.signal.aborted) return null;
+      if (message.type === "result") return message;
+      turn.reporter.handle(message);
+    }
+    return null;
+  }
+
+  private queryOptions(chatId: number): Options {
+    const model = this.modelOption(chatId);
+    return {
+      env: this.env,
+      cwd: this.workingDir,
+      ...(model ? { model } : {}),
+      includePartialMessages: true,
+      // Never bypassPermissions, not even for /yolo: Claude Code refuses it when
+      // running as root. decide() approves everything instead.
+      permissionMode: "default",
+      // Without this the SDK sends a minimal prompt instead of Claude Code's
+      systemPrompt: { type: "preset", preset: "claude_code" },
+      settingSources: ["user", "project", "local"],
+      // Unless they are named here, Claude searches through Bash instead, which
+      // needs approval far more often
+      allowedTools: ["Grep", "Glob"],
+    };
+  }
+
+  /** Decide whether Claude may use a tool, asking the user if necessary. */
+  private async decide(
+    chatId: number,
+    toolName: string,
+    input: Record<string, unknown>,
+    signal: AbortSignal,
+    turn: ActiveTurn | undefined, // undefined when Claude is working by itself
+    approveAll = this.isYolo(chatId)
+  ): Promise<PermissionResult> {
+    const ask = turn?.callbacks;
+    const status = (text: string) => {
+      turn?.reporter.stopSpinner(); // tool status is more informative
+      ask?.onStatusUpdate(text);
+    };
+    const allow: PermissionResult = { behavior: "allow", updatedInput: input };
+    const deny = (message: string): PermissionResult => ({ behavior: "deny", message });
+    const detail = toolDetail(toolName, input);
+
+    // Relay questions to the user and collect the answers
+    if (toolName === "AskUserQuestion") {
+      logTool(toolName, "", this.tag);
+      status("Asking user...");
+      const questions = (input.questions || []) as AskUserQuestion[];
+      const answers = await unlessAborted<Record<string, string> | null>(
+        ask ? ask.onAskUser(questions) : this.background?.onAskUser(chatId, questions) ?? Promise.resolve(null),
+        signal,
+        null
+      );
+      if (!answers) return deny("User did not answer (cancelled or timed out)");
+      return { behavior: "allow", updatedInput: { ...input, answers } };
+    }
+
+    if (toolName === "ExitPlanMode" && !approveAll) {
+      logTool(toolName, "", this.tag);
+      status("Waiting for plan approval...");
+      const plan = typeof input.plan === "string" ? input.plan : undefined;
+      const approved = await unlessAborted(
+        ask ? ask.onPlanApproval(plan) : this.background?.onPlanApproval(chatId, plan) ?? Promise.resolve(false),
+        signal,
+        false
+      );
+      return approved ? allow : deny("User rejected the plan via Telegram");
+    }
+
+    const key = approvalKey(toolName, input);
+    const approvedBefore = this.sessionApprovals.get(chatId)?.has(key);
+    if (approveAll || approvedBefore || AUTO_APPROVE_TOOLS.includes(toolName)) {
+      logTool(approvedBefore ? `${toolName} (session-approved)` : toolName, detail, this.tag);
+      status(formatToolStatus(toolName, toolStatusDetail(toolName, input)));
+      return allow;
+    }
+
+    logTool(`${toolName} (awaiting approval)`, detail, this.tag);
+    status("Waiting for approval...");
+    const answer = await unlessAborted<Approval>(
+      ask ? ask.onToolApproval(toolName, input) : this.background?.onToolApproval(chatId, toolName, input) ?? Promise.resolve("deny"),
+      signal,
+      "deny"
+    );
+    logApproval(toolName, answer, this.tag);
+    if (answer === "deny") return deny("User denied this action via Telegram");
+    if (answer === "always") {
+      const approvals = this.sessionApprovals.get(chatId) ?? new Set();
+      this.sessionApprovals.set(chatId, approvals.add(key));
+    }
+    return allow;
   }
 }
