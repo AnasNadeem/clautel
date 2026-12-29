@@ -1,6 +1,6 @@
 {
   "name": "clautel",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "Telegram bridge for Claude Code - use Claude from your phone",
   "type": "module",
   "bin": {
@@ -10,7 +10,7 @@
     "dist"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "scripts": {
     "build": "rm -rf dist && tsc && chmod +x dist/cli.js",
@@ -36,7 +36,7 @@
     "mobile"
   ],
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.2.52",
+    "@anthropic-ai/claude-agent-sdk": "0.2.52",
     "@ngrok/ngrok": "^1",
     "dotenv": "^16",
     "grammy": "^1",
