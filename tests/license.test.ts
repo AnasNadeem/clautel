@@ -273,6 +273,24 @@ describe("license - getLicenseInfo", () => {
   });
 });
 
+describe("license - server problems", () => {
+  beforeEach(() => cleanup());
+  afterEach(() => cleanup());
+
+  it("doesn't call a license expired when the server couldn't check it", async () => {
+    saveLicense({ ...defaultLicenseState(), status: "expired", licenseKey: "k", instanceId: "i" });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('{"error":"Invalid response from license server"}', { status: 502 })) as typeof fetch;
+    try {
+      const result = await checkLicenseForStartup();
+      assert.equal(result.allowed, false);
+      assert.match(result.reason ?? "", /couldn't check your license/i);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
 describe("waitForLicense", () => {
   it("waits for a license instead of giving up, and says why once", async () => {
     const { waitForLicense, saveLicense, defaultLicenseState, invalidateCache } = await import("../src/license.js");

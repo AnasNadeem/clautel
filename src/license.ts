@@ -526,14 +526,14 @@ export async function validateLicense(
     });
 
     if (res.status === 200) {
-      // Strict body validation — reject empty 200 from local proxies
+      // Dodo answers 200 for unknown and lapsed keys too: only `valid` tells them apart
       try {
         const body = (await res.json()) as Record<string, unknown>;
-        if (!body.id || typeof body.id !== "string") return "error";
+        if (typeof body.valid !== "boolean") return "error";
+        return body.valid ? "valid" : "invalid";
       } catch {
         return "error";
       }
-      return "valid";
     }
     if (res.status === 404 || res.status === 403 || res.status === 422) return "invalid";
     return "error";
@@ -605,6 +605,9 @@ export async function checkLicenseForStartup(): Promise<LicenseCheckResult> {
         state.warningsSent = 0;
         saveLicense(state);
         return { allowed: true };
+      }
+      if (result === "error") {
+        return { allowed: false, reason: "Couldn't check your license with the server. If you have a subscription, there's no need to buy again: Clautel keeps trying." };
       }
     }
     return { allowed: false, reason: "License expired." };

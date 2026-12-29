@@ -212,44 +212,32 @@ async function handleValidate(body: Record<string, unknown>, env: Env): Promise<
     }),
   });
 
-  const now = Math.floor(Date.now() / 1000);
-
+  // Dodo answers 200 for unknown and lapsed keys too: only `valid` tells them apart
+  let valid: boolean;
   if (dodoRes.status === 200) {
-    const dodoData = (await dodoRes.json()) as Record<string, unknown>;
-    if (!dodoData.id || typeof dodoData.id !== "string") {
+    const dodoData = (await dodoRes.json()) as Record<string, unknown> | null;
+    if (typeof dodoData?.valid !== "boolean") {
       return errorResponse("Invalid response from license server", 502);
     }
-
-    const token: SignedToken = {
-      licenseKey,
-      instanceId,
-      status: "active",
-      issuedAt: now,
-      expiresAt: now + 3600,
-    };
-
-    const privateKey = await getPrivateKey(env.ED25519_PRIVATE_KEY_HEX);
-    const signature = await signToken(token, privateKey);
-
-    return jsonResponse({ token, signature });
+    valid = dodoData.valid;
+  } else if (dodoRes.status === 404 || dodoRes.status === 403 || dodoRes.status === 422) {
+    valid = false;
+  } else {
+    return errorResponse("License server error", 502);
   }
 
-  if (dodoRes.status === 404 || dodoRes.status === 403 || dodoRes.status === 422) {
-    const token: SignedToken = {
-      licenseKey,
-      instanceId,
-      status: "invalid",
-      issuedAt: now,
-      expiresAt: now + 3600,
-    };
+  const now = Math.floor(Date.now() / 1000);
+  const token: SignedToken = {
+    licenseKey,
+    instanceId,
+    status: valid ? "active" : "invalid",
+    issuedAt: now,
+    expiresAt: now + 3600,
+  };
+  const privateKey = await getPrivateKey(env.ED25519_PRIVATE_KEY_HEX);
+  const signature = await signToken(token, privateKey);
 
-    const privateKey = await getPrivateKey(env.ED25519_PRIVATE_KEY_HEX);
-    const signature = await signToken(token, privateKey);
-
-    return jsonResponse({ token, signature }, dodoRes.status);
-  }
-
-  return errorResponse("License server error", 502);
+  return jsonResponse({ token, signature }, valid ? 200 : 403);
 }
 
 async function handleHealthCheck(body: Record<string, unknown>, env: Env): Promise<Response> {

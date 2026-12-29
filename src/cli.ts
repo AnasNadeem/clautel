@@ -691,7 +691,7 @@ async function cmdRecheck(): Promise<void> {
 
   if (result === "invalid") {
     console.error("Server says this license is cancelled or expired.");
-    console.error("If you believe this is wrong, contact support.");
+    console.error("If your subscription is active, activate this machine again: clautel activate <key>");
     process.exit(1);
   }
 
