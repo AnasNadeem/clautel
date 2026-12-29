@@ -22,7 +22,7 @@ export function isolateHome(prefix: string): { home: string; restore: () => void
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 }); // Claude may still be writing
+      fs.rmSync(home, { recursive: true, force: true });
     },
   };
 }
