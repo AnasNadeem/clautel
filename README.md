@@ -43,16 +43,22 @@ Then DM each worker bot directly to use Claude Code:
 |---|---|
 | Send any message | Talk to Claude Code |
 | Send a photo/document | Include as context |
-| `/model` | Switch model (Opus / Sonnet / Haiku) |
+| `/model` | Switch model, keeping the conversation |
 | `/cost` | Show token usage for the session |
 | `/session` | Get session ID to continue in CLI |
 | `/resume` | Resume a CLI session in Telegram |
 | `/preview` | Start dev server and open live preview |
 | `/preview <port>` | Open tunnel to a running server |
 | `/close` | Close active preview tunnel |
-| `/new` | Start a fresh session |
+| `/new` | Start a fresh session and stop anything Claude left running |
 | `/cancel` | Abort current operation |
 | `/feedback` | Send feedback or report an issue |
+
+### Background Work
+
+Claude keeps working between messages. A dev server, watcher or cron job it starts stays up after it replies, and the bot messages you when one has news. Try "check the deploy every 5 minutes and tell me when it's live".
+
+This lasts until you send `/new` or the daemon stops. For tasks that should survive a restart, use `/schedule`.
 
 ### Live Preview
 

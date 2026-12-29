@@ -1,6 +1,6 @@
 # Catching up with Claude: design
 
-Date: 2026-12-29. Status: phase 1 is in review, phases 2 and 3 are planned.
+Date: 2026-12-29. Status: phase 1 is merged, phase 2 is in review, phase 3 is planned.
 
 Clautel was last updated in April 2026 and runs on Claude Agent SDK `0.2.52`. The
 current SDK is `0.3.358`. This document covers what that gap broke, what is out of
@@ -53,12 +53,27 @@ Work items:
 - **Search tools.** Name `Grep` and `Glob` in `allowedTools`. Without that, newer SDKs
   search through Bash, which causes more approval prompts.
 - **Tool names.** Handle `Agent` and the `Task*` tools that replaced `TodoWrite`.
-- **Permissions.** Pass `allowDangerouslySkipPermissions` with bypass mode, as the SDK
-  documentation requires.
+- **Permissions.** Stop using bypass mode, which Claude Code refuses when running as
+  root. For `/yolo` and scheduled tasks, Clautel approves each request itself, so
+  `/yolo` can also be switched while Claude is working.
 - **Compile errors.** Two are known: the stream event cast in `claude.ts`, and the
   `cron` type namespace in `scheduler.ts`.
 - **Install size.** The new SDK ships a native binary per platform. A trial install
   took about 400 MB, against 165 MB for this repo's `node_modules` today.
+
+Decided while building it:
+
+- **Whose turn is it?** Claude now also takes turns of its own. Every result names the
+  messages it answers. A result that names none goes to the chat as a "Background
+  update" and never into the reply to another message.
+- **Idle sessions.** An idle process holds about 170 MB, so it ends after 30 minutes and
+  the next message resumes the session. It stays while a background task or cron job
+  exists.
+- **CLI handoff.** A live process doesn't notice when the same session continues in the
+  CLI. Before each message we check whether the session file ends with a message we never
+  saw, and reload the session if so.
+- **Default model.** Until the user picks one, Claude Code decides, which includes the
+  model in the user's own Claude Code settings.
 
 ## Phase 3: 3.1.0, features
 
