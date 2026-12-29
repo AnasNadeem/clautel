@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import cron from "node-cron";
+import cron, { type ScheduledTask } from "node-cron";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { DATA_DIR } from "./config.js";
+import { claudeEnv } from "./env.js";
 
 const SCHEDULES_FILE = path.join(DATA_DIR, "schedules.json");
 
@@ -43,7 +44,7 @@ function saveSchedules(schedules: Schedule[]): void {
 // --- Schedule Manager ---
 
 export class ScheduleManager {
-  private tasks = new Map<string, cron.ScheduledTask>();
+  private tasks = new Map<string, ScheduledTask>();
   private runCallback: ScheduleRunCallback;
 
   constructor(runCallback: ScheduleRunCallback) {
@@ -143,23 +144,22 @@ export async function parseScheduleWithClaude(input: string): Promise<{
     `Input: "${input.replace(/"/g, '\\"')}"`;
 
   try {
-    // Strip CLAUDECODE env var so SDK subprocess doesn't refuse to start
-    const { CLAUDECODE: _, ...cleanEnv } = process.env;
-
     let resultText = "";
     const q = query({
       prompt,
       options: {
-        env: cleanEnv,
-        model: "claude-haiku-4-5-20251001",
+        env: claudeEnv(),
+        model: "haiku",
         maxTurns: 1,
-        permissionMode: "bypassPermissions",
+        tools: [],
+        settingSources: ["user"],
+        persistSession: false,
       },
     });
 
     for await (const message of q) {
       if (message.type === "result" && message.subtype === "success") {
-        resultText = (message as Record<string, unknown>).result as string || "";
+        resultText = message.result;
       }
     }
 

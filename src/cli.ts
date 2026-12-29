@@ -5,15 +5,13 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { rotateLog } from "./log.js";
+import { SYSTEMD_UNIT, launchdPlist, missingProgram, serviceFile, systemdUnit } from "./service.js";
 
 const DATA_DIR = path.join(os.homedir(), ".clautel");
 const PID_FILE = path.join(DATA_DIR, "daemon.pid");
 const LOG_FILE = path.join(DATA_DIR, "app.log");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
-const LOG_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
-const LOG_KEEP_COUNT = 3; // keep app.log.1, app.log.2, app.log.3
-
-const LAUNCHD_LABEL = "com.clautel.daemon";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION: string = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf-8")).version; } catch { return "unknown"; } })();
@@ -40,23 +38,6 @@ function resolveDaemonCmd(): [string, string[]] {
 }
 
 const DAEMON_CMD = resolveDaemonCmd();
-
-function rotateLog(): void {
-  try {
-    if (!fs.existsSync(LOG_FILE)) return;
-    const stat = fs.statSync(LOG_FILE);
-    if (stat.size < LOG_MAX_BYTES) return;
-
-    // Shift existing rotated logs: app.log.2 → app.log.3, app.log.1 → app.log.2, etc.
-    for (let i = LOG_KEEP_COUNT - 1; i >= 1; i--) {
-      const from = `${LOG_FILE}.${i}`;
-      const to = `${LOG_FILE}.${i + 1}`;
-      if (fs.existsSync(from)) fs.renameSync(from, to);
-    }
-    // Current log becomes app.log.1
-    fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
-  } catch {}
-}
 
 function isRunning(pid: number): boolean {
   try {
@@ -106,10 +87,6 @@ function hasSystemd(): boolean {
   }
 }
 
-function getSystemdServicePath(): string {
-  return path.join(os.homedir(), ".config", "systemd", "user", "clautel.service");
-}
-
 /** Poll for daemon PID file + running process. Returns PID or null on timeout. */
 async function waitForDaemon(timeoutMs = 10_000, intervalMs = 200): Promise<number | null> {
   const deadline = Date.now() + timeoutMs;
@@ -148,7 +125,7 @@ function readTailLines(filePath: string, lineCount: number, maxBytes = 32_768): 
 
 function startDirect(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  rotateLog();
+  rotateLog(LOG_FILE);
 
   const logFd = fs.openSync(LOG_FILE, "a");
 
@@ -325,91 +302,8 @@ async function cmdStart(): Promise<void> {
     process.exit(1);
   }
 
-  // On macOS with launchd service installed, use launchctl to start
-  if (process.platform === "darwin" && fs.existsSync(getPlistPath())) {
-    // Unload stale service first — fixes "Load failed: 5: Input/output error"
-    // which occurs when the plist is already loaded from a previous session
-    await launchctlExec(["unload", getPlistPath()]);
-
-    const { code, stderr } = await launchctlExec(["load", getPlistPath()]);
-
-    // launchctl can exit 0 even on failure (macOS quirk) — check stderr too
-    const loadFailed = code !== 0 || stderr.includes("Load failed");
-
-    if (loadFailed) {
-      console.error(`launchd: ${stderr.trim() || `exit code ${code}`}`);
-      console.log("Starting directly instead...");
-      startDirect();
-      return;
-    }
-
-    const newPid = await waitForDaemon();
-    if (newPid) {
-      console.log(`Started via launchd (PID ${newPid})`);
-      console.log(`Logs: clautel logs`);
-    } else {
-      // Daemon didn't start — show diagnostics and fall back to direct
-      console.error("Daemon did not start via launchd.");
-      if (fs.existsSync(LOG_FILE)) {
-        const lines = readTailLines(LOG_FILE, 5);
-        if (lines.length > 0) {
-          console.error("Recent logs:\n  " + lines.join("\n  "));
-        }
-      } else {
-        console.error("No log file — daemon crashed before writing output.");
-        console.error("Run manually to see errors:");
-        console.error(`  ${DAEMON_CMD[0]} ${DAEMON_CMD[1].join(" ")}`);
-      }
-      console.log("\nFalling back to direct start...");
-      await launchctlExec(["unload", getPlistPath()]);
-      startDirect();
-    }
-    return;
-  }
-
-  // On macOS without service installed, install it now
-  if (process.platform === "darwin") {
-    console.log("Installing auto-start service...");
-    await cmdInstallService();
-    return;
-  }
-
-  // On Linux with systemd service installed, use systemctl to start
-  if (process.platform === "linux" && fs.existsSync(getSystemdServicePath())) {
-    const { code, stderr } = await systemctlExec(["start", "clautel"]);
-    if (code !== 0) {
-      console.error(`systemd: ${stderr.trim() || `exit code ${code}`}`);
-      console.log("Starting directly instead...");
-      startDirect();
-      return;
-    }
-
-    const newPid = await waitForDaemon();
-    if (newPid) {
-      console.log(`Started via systemd (PID ${newPid})`);
-      console.log(`Logs: clautel logs`);
-    } else {
-      console.error("Daemon did not start via systemd.");
-      if (fs.existsSync(LOG_FILE)) {
-        const lines = readTailLines(LOG_FILE, 5);
-        if (lines.length > 0) {
-          console.error("Recent logs:\n  " + lines.join("\n  "));
-        }
-      } else {
-        console.error("No log file — daemon crashed before writing output.");
-        console.error("Run manually to see errors:");
-        console.error(`  ${DAEMON_CMD[0]} ${DAEMON_CMD[1].join(" ")}`);
-      }
-      console.log("\nFalling back to direct start...");
-      await systemctlExec(["stop", "clautel"]);
-      startDirect();
-    }
-    return;
-  }
-
-  // On Linux without service, install systemd service if available
-  if (process.platform === "linux" && hasSystemd()) {
-    console.log("Installing auto-start service...");
+  // Write the service file anew every time: Clautel or Node may have moved since
+  if (process.platform === "darwin" || (process.platform === "linux" && hasSystemd())) {
     await cmdInstallService();
     return;
   }
@@ -420,9 +314,9 @@ async function cmdStart(): Promise<void> {
 async function cmdStop(): Promise<void> {
   // On macOS with launchd service installed, use launchctl to unload so
   // KeepAlive doesn't immediately restart the daemon
-  if (process.platform === "darwin" && fs.existsSync(getPlistPath())) {
+  if (process.platform === "darwin" && fs.existsSync(serviceFile())) {
     const pid = readPid();
-    const { code } = await launchctlExec(["unload", getPlistPath()]);
+    const { code } = await launchctlExec(["unload", serviceFile()]);
     if (code === 0) {
       fs.rmSync(PID_FILE, { force: true });
       console.log("Stopped (launchd service unloaded).");
@@ -442,9 +336,9 @@ async function cmdStop(): Promise<void> {
 
   // On Linux with systemd service installed, use systemctl to stop so
   // Restart=always doesn't immediately restart the daemon
-  if (process.platform === "linux" && fs.existsSync(getSystemdServicePath())) {
+  if (process.platform === "linux" && fs.existsSync(serviceFile())) {
     const pid = readPid();
-    const { code } = await systemctlExec(["stop", "clautel"]);
+    const { code } = await systemctlExec(["stop", SYSTEMD_UNIT]);
     if (code === 0) {
       fs.rmSync(PID_FILE, { force: true });
       console.log("Stopped (systemd service stopped).");
@@ -473,14 +367,25 @@ async function cmdStop(): Promise<void> {
   console.log(`Stopped (PID ${pid})`);
 }
 
-function cmdStatus(): void {
+async function cmdStatus(): Promise<void> {
   const pid = readPid();
   if (!pid || !isRunning(pid)) {
     console.log("Status: stopped");
+    const missing = missingProgram();
+    if (missing) {
+      console.log(`The background service can't find ${missing}`);
+      console.log("Clautel or Node was moved or removed. To fix it, run: clautel start");
+    }
     return;
   }
   console.log(`Status: running (PID ${pid})`);
   console.log(`Logs: ${LOG_FILE}`);
+  if (fs.existsSync(CONFIG_FILE)) {
+    const { loadLicense } = await import("./license.js");
+    if (loadLicense().status === "expired") {
+      console.log("The bots are off because there is no valid license. See: clautel license");
+    }
+  }
 }
 
 function cmdLogs(): void {
@@ -526,10 +431,6 @@ function cmdLogs(): void {
   });
 }
 
-function getPlistPath(): string {
-  return path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
-}
-
 async function cmdInstallService(): Promise<void> {
   if (process.platform !== "darwin" && process.platform !== "linux") {
     console.error("install-service is supported on macOS (launchd) and Linux (systemd).");
@@ -561,54 +462,28 @@ async function cmdInstallService(): Promise<void> {
   }
 }
 
-async function installLaunchdService(): Promise<void> {
+function serviceSpec() {
   const [cmd, args] = DAEMON_CMD;
-  const programArgs = [cmd, ...args];
+  return {
+    program: [cmd, ...args],
+    logFile: LOG_FILE,
+    home: os.homedir(),
+    path: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+  };
+}
 
-  // Only PATH and HOME in the plist — secrets come from ~/.clautel/config.json at runtime
-  const envEntries: string[] = [
-    `    <key>PATH</key>\n    <string>${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}</string>`,
-    `    <key>HOME</key>\n    <string>${os.homedir()}</string>`,
-  ];
-
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    ${programArgs.map((a) => `<string>${a}</string>`).join("\n    ")}
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>35</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-${envEntries.join("\n")}
-  </dict>
-</dict>
-</plist>`;
-
-  const agentsDir = path.dirname(getPlistPath());
+async function installLaunchdService(): Promise<void> {
+  const agentsDir = path.dirname(serviceFile());
   fs.mkdirSync(agentsDir, { recursive: true });
 
   // Unload existing service if present (properly awaited for clean reinstall)
-  if (fs.existsSync(getPlistPath())) {
-    await launchctlExec(["unload", getPlistPath()]);
+  if (fs.existsSync(serviceFile())) {
+    await launchctlExec(["unload", serviceFile()]);
   }
 
-  fs.writeFileSync(getPlistPath(), plist, { mode: 0o600 });
+  fs.writeFileSync(serviceFile(), launchdPlist(serviceSpec()), { mode: 0o600 });
 
-  const { code, stderr } = await launchctlExec(["load", getPlistPath()]);
+  const { code, stderr } = await launchctlExec(["load", serviceFile()]);
   const loadFailed = code !== 0 || stderr.includes("Load failed");
 
   if (loadFailed) {
@@ -621,7 +496,7 @@ ${envEntries.join("\n")}
   const newPid = await waitForDaemon();
   if (newPid) {
     console.log("Service installed and started.");
-    console.log(`Plist: ${getPlistPath()}`);
+    console.log(`Plist: ${serviceFile()}`);
     console.log("The daemon will auto-restart on crash and start at login.");
   } else {
     console.error("Service installed but daemon did not start.");
@@ -636,47 +511,25 @@ ${envEntries.join("\n")}
       console.error(`  ${DAEMON_CMD[0]} ${DAEMON_CMD[1].join(" ")}`);
     }
     console.log("\nFalling back to direct start...");
-    await launchctlExec(["unload", getPlistPath()]);
+    await launchctlExec(["unload", serviceFile()]);
     startDirect();
   }
 }
 
 async function installSystemdService(): Promise<void> {
-  const [cmd, args] = DAEMON_CMD;
-  const execStart = [cmd, ...args].join(" ");
-
-  const unit = `[Unit]
-Description=Clautel - Telegram bridge for Claude Code
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${execStart}
-Restart=always
-RestartSec=10
-StandardOutput=append:${LOG_FILE}
-StandardError=append:${LOG_FILE}
-Environment=HOME=${os.homedir()}
-Environment=PATH=${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}
-
-[Install]
-WantedBy=default.target
-`;
-
-  const serviceDir = path.dirname(getSystemdServicePath());
+  const serviceDir = path.dirname(serviceFile());
   fs.mkdirSync(serviceDir, { recursive: true });
 
   // Stop existing service if present (for clean reinstall)
-  if (fs.existsSync(getSystemdServicePath())) {
-    await systemctlExec(["stop", "clautel"]);
+  if (fs.existsSync(serviceFile())) {
+    await systemctlExec(["stop", SYSTEMD_UNIT]);
   }
 
-  fs.writeFileSync(getSystemdServicePath(), unit, { mode: 0o644 });
+  fs.writeFileSync(serviceFile(), systemdUnit(serviceSpec()), { mode: 0o644 });
 
   await systemctlExec(["daemon-reload"]);
-  await systemctlExec(["enable", "clautel"]);
-  const { code, stderr } = await systemctlExec(["start", "clautel"]);
+  await systemctlExec(["enable", SYSTEMD_UNIT]);
+  const { code, stderr } = await systemctlExec(["start", SYSTEMD_UNIT]);
 
   if (code !== 0) {
     console.error(`systemd: ${stderr.trim() || `exit code ${code}`}`);
@@ -688,7 +541,7 @@ WantedBy=default.target
   const newPid = await waitForDaemon();
   if (newPid) {
     console.log("Service installed and started.");
-    console.log(`Unit: ${getSystemdServicePath()}`);
+    console.log(`Unit: ${serviceFile()}`);
     console.log("The daemon will auto-restart on crash and start at login.");
   } else {
     console.error("Service installed but daemon did not start.");
@@ -703,31 +556,31 @@ WantedBy=default.target
       console.error(`  ${DAEMON_CMD[0]} ${DAEMON_CMD[1].join(" ")}`);
     }
     console.log("\nFalling back to direct start...");
-    await systemctlExec(["stop", "clautel"]);
+    await systemctlExec(["stop", SYSTEMD_UNIT]);
     startDirect();
   }
 }
 
 async function cmdUninstallService(): Promise<void> {
   if (process.platform === "darwin") {
-    if (!fs.existsSync(getPlistPath())) {
+    if (!fs.existsSync(serviceFile())) {
       console.log("Service not installed.");
       return;
     }
-    await launchctlExec(["unload", getPlistPath()]);
-    fs.rmSync(getPlistPath(), { force: true });
+    await launchctlExec(["unload", serviceFile()]);
+    fs.rmSync(serviceFile(), { force: true });
     console.log("Service uninstalled.");
     return;
   }
 
   if (process.platform === "linux") {
-    if (!fs.existsSync(getSystemdServicePath())) {
+    if (!fs.existsSync(serviceFile())) {
       console.log("Service not installed.");
       return;
     }
-    await systemctlExec(["stop", "clautel"]);
-    await systemctlExec(["disable", "clautel"]);
-    fs.rmSync(getSystemdServicePath(), { force: true });
+    await systemctlExec(["stop", SYSTEMD_UNIT]);
+    await systemctlExec(["disable", SYSTEMD_UNIT]);
+    fs.rmSync(serviceFile(), { force: true });
     await systemctlExec(["daemon-reload"]);
     console.log("Service uninstalled.");
     return;
@@ -838,7 +691,7 @@ async function cmdRecheck(): Promise<void> {
 
   if (result === "invalid") {
     console.error("Server says this license is cancelled or expired.");
-    console.error("If you believe this is wrong, contact support.");
+    console.error("If your subscription is active, activate this machine again: clautel activate <key>");
     process.exit(1);
   }
 
@@ -914,7 +767,7 @@ switch (command) {
     cmdStop().catch((err) => { console.error(err); process.exit(1); });
     break;
   case "status":
-    cmdStatus();
+    cmdStatus().catch((err) => { console.error(err); process.exit(1); });
     break;
   case "logs":
     cmdLogs();

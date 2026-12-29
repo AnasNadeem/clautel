@@ -526,14 +526,14 @@ export async function validateLicense(
     });
 
     if (res.status === 200) {
-      // Strict body validation — reject empty 200 from local proxies
+      // Dodo answers 200 for unknown and lapsed keys too: only `valid` tells them apart
       try {
         const body = (await res.json()) as Record<string, unknown>;
-        if (!body.id || typeof body.id !== "string") return "error";
+        if (typeof body.valid !== "boolean") return "error";
+        return body.valid ? "valid" : "invalid";
       } catch {
         return "error";
       }
-      return "valid";
     }
     if (res.status === 404 || res.status === 403 || res.status === 422) return "invalid";
     return "error";
@@ -605,6 +605,9 @@ export async function checkLicenseForStartup(): Promise<LicenseCheckResult> {
         state.warningsSent = 0;
         saveLicense(state);
         return { allowed: true };
+      }
+      if (result === "error") {
+        return { allowed: false, reason: "Couldn't check your license with the server. If you have a subscription, there's no need to buy again: Clautel keeps trying." };
       }
     }
     return { allowed: false, reason: "License expired." };
@@ -704,6 +707,27 @@ export async function checkLicenseForStartup(): Promise<LicenseCheckResult> {
   return { allowed: false, reason: "Unknown license state." };
 }
 
+const LICENSE_RETRY_MS = 5 * 60 * 1000;
+
+/**
+ * Resolves once there is a valid license. Exiting instead would make launchd or
+ * systemd restart the daemon, and ask the license server, every few seconds.
+ */
+export async function waitForLicense(
+  onBlocked: (reason: string) => void,
+  retryMs = LICENSE_RETRY_MS
+): Promise<LicenseCheckResult> {
+  let lastReason: string | undefined;
+  while (true) {
+    const result = await checkLicenseForStartup();
+    if (result.allowed) return result;
+    const reason = result.reason ?? "License required.";
+    if (reason !== lastReason) onBlocked(reason);
+    lastReason = reason;
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+  }
+}
+
 // --- Per-Query Check (Fast, In-Memory) ---
 
 export function checkLicenseForQuery(): LicenseCheckResult {
@@ -762,12 +786,13 @@ export function checkLicenseForQuery(): LicenseCheckResult {
 export function startPeriodicValidation(): NodeJS.Timeout {
   return setInterval(async () => {
     const state = getCachedLicense();
-    if (state.status !== "active" && state.status !== "grace") return;
+    if (!state.licenseKey) return;
 
     const result = await validateLicense(state);
 
     if (result === "valid") {
-      if (state.status === "grace") {
+      // "expired" too: after a long time offline that only means we couldn't check
+      if (state.status !== "active") {
         state.status = "active";
         state.graceStartedAt = null;
         state.warningsSent = 0;

@@ -43,16 +43,22 @@ Then DM each worker bot directly to use Claude Code:
 |---|---|
 | Send any message | Talk to Claude Code |
 | Send a photo/document | Include as context |
-| `/model` | Switch model (Opus / Sonnet / Haiku) |
+| `/model` | Switch model, keeping the conversation |
 | `/cost` | Show token usage for the session |
 | `/session` | Get session ID to continue in CLI |
 | `/resume` | Resume a CLI session in Telegram |
 | `/preview` | Start dev server and open live preview |
 | `/preview <port>` | Open tunnel to a running server |
 | `/close` | Close active preview tunnel |
-| `/new` | Start a fresh session |
+| `/new` | Start a fresh session and stop anything Claude left running |
 | `/cancel` | Abort current operation |
 | `/feedback` | Send feedback or report an issue |
+
+### Background Work
+
+Claude keeps working between messages. A dev server, watcher or cron job it starts stays up after it replies, and the bot messages you when one has news. Try "check the deploy every 5 minutes and tell me when it's live".
+
+This lasts until you send `/new` or the daemon stops. For tasks that should survive a restart, use `/schedule`.
 
 ### Live Preview
 
@@ -60,11 +66,11 @@ Preview your dev server on your phone with a public URL — powered by [ngrok](h
 
 | Command | Description |
 |---|---|
-| `/preview` | Claude starts the dev server and opens an ngrok tunnel |
+| `/preview` | Claude starts the dev server, and you get a link to it |
 | `/preview <port>` | Open a tunnel to an already-running server |
 | `/close` | Close an active preview tunnel |
 
-When you run `/preview` without a port, Claude will automatically start the dev server, set up ngrok, and share the public URL. You can also pass a port directly (e.g. `/preview 3000`) to tunnel an existing server instantly.
+When you run `/preview` without a port, Claude starts the dev server and Clautel opens the tunnel. You don't need to install ngrok. You can also pass a port directly (e.g. `/preview 3000`) to tunnel an existing server instantly.
 
 You'll be prompted for a free ngrok auth token on first use, or you can set it up during `clautel setup`.
 
@@ -90,13 +96,13 @@ Conversation history is shown when resuming, so you can pick up where you left o
 clautel setup              # configure token, user ID, and license
 clautel start              # start daemon in background
 clautel stop               # stop daemon
-clautel status             # check if running
+clautel status             # check if running, and what to do if not
 clautel logs               # tail logs (Ctrl+C to exit)
 clautel activate <key>     # activate a license key
 clautel deactivate         # free this machine's activation slot
 clautel license            # show current license status
-clautel install-service    # install as macOS launchd service
-clautel uninstall-service  # remove the launchd service
+clautel install-service    # install as a service (macOS launchd / Linux systemd)
+clautel uninstall-service  # remove the service
 ```
 
 ## Updating

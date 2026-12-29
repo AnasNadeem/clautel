@@ -6,8 +6,8 @@ const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.ur
 
 describe("package.json", () => {
   // npm ignores our lockfile for `npm install -g clautel`, so a range here means
-  // users run an SDK we never tested. From 0.2.141 at the latest, background
-  // processes die when a reply ends, which breaks /preview.
+  // users run an SDK we never tested. That is how 2.4.1 ended up on 0.2.141,
+  // which broke /preview.
   it("pins an exact Agent SDK version", () => {
     assert.match(pkg.dependencies["@anthropic-ai/claude-agent-sdk"], /^\d+\.\d+\.\d+$/);
   });

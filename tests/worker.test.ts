@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach, after } from "node:test";
+import { describe, it, beforeEach, afterEach, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { isolateHome, activateTestLicense, fakeQuery, until } from "./helpers.js";
@@ -8,6 +8,7 @@ const { ClaudeBridge } = await import("../src/claude.js");
 const { createWorker } = await import("../src/worker.js");
 const { TunnelManager } = await import("../src/tunnel.js");
 const { ScheduleManager } = await import("../src/scheduler.js");
+const { config } = await import("../src/config.js");
 await activateTestLicense();
 
 const OWNER = 999;
@@ -22,10 +23,21 @@ after(() => {
 function setup(options?: Parameters<typeof fakeQuery>[0]) {
   const sdk = fakeQuery(options);
   const bridge = new ClaudeBridge(7, home, "test_bot", sdk.query);
+  const tunnels = new TunnelManager("token");
+  const openPorts = new Set<number>();
+  tunnels.openTunnel = async (_chatId, port) => {
+    openPorts.add(port);
+    return "https://demo.ngrok.example";
+  };
+  tunnels.closeTunnel = async () => {
+    const wasOpen = openPorts.size > 0;
+    openPorts.clear();
+    return wasOpen;
+  };
   const bot = createWorker(
     { id: 7, token: "7:TEST", username: "test_bot", workingDir: home } as never,
     bridge,
-    new TunnelManager(undefined),
+    tunnels,
     new ScheduleManager(async () => {})
   );
   bot.botInfo = { id: 7, is_bot: true, first_name: "t", username: "test_bot" } as never;
@@ -54,7 +66,7 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
   const texts = () => sent.filter((s) => s.method === "sendMessage").map((s) => String(s.payload.text));
   const buttons = () => sent.flatMap((s) => (s.payload.reply_markup?.inline_keyboard ?? []).flat()) as Array<{ text: string; callback_data: string }>;
 
-  return { sdk, bridge, message, command, press, document, texts, buttons };
+  return { sdk, bridge, openPorts, message, command, press, document, texts, buttons };
 }
 
 const fileIn = (prompt: string) => prompt.match(/saved at (\S+)/)![1];
@@ -99,7 +111,7 @@ describe("worker - files sent while Claude is busy", () => {
   });
 
   it("survive a cancelled request that finishes late", async () => {
-    const slow = setup({ abortDelayMs: 50 });
+    const slow = setup({ interruptDelayMs: 50 });
     await slow.document("old.txt");
     const first = await slow.sdk.started(1);
     await slow.command("/cancel");
@@ -154,5 +166,138 @@ describe("worker - approval buttons", () => {
 
   it("say which tool Always Allow covers otherwise", async () => {
     assert.ok((await labelsFor("Edit", { file_path: "a.ts" })).includes("Always Allow Edit"));
+  });
+});
+
+describe("worker - background updates", () => {
+  it("are sent to the chat", async () => {
+    await env.message({ text: "check the site every minute" });
+    (await env.sdk.started(1)).finish("scheduled");
+    await until(() => env.texts().some((t) => / tokens \|/.test(t)), "the reply");
+    env.sdk.sessions[0].backgroundTurn("The site is **down**");
+    await until(() => env.texts().some((t) => t.includes("The site is <b>down</b>")), "the update");
+    assert.ok(env.texts().some((t) => t.includes("Background update")));
+  });
+
+  it("don't end up in the reply to a message sent meanwhile", async () => {
+    await env.message({ text: "one" });
+    (await env.sdk.started(1)).finish("first");
+    await until(() => !env.bridge.isProcessing(OWNER), "the first reply");
+    await env.message({ text: "two" });
+    const call = await env.sdk.started(2);
+    call.session.backgroundTurn("CRON FIRED");
+    call.stream("the answer");
+    call.finish("the answer");
+    await until(() => env.texts().includes("the answer"), "the clean answer");
+  });
+});
+
+describe("worker - /model", () => {
+  it("lists current models and keeps the conversation when switching", async () => {
+    await env.message({ text: "hi" });
+    (await env.sdk.started(1)).finish();
+    await until(() => !env.bridge.isProcessing(OWNER), "the reply");
+    await env.command("/model");
+    await until(() => env.buttons().some((b) => b.text === "Opus 9"), "the model buttons");
+    await env.press("model:opus");
+    assert.equal(env.bridge.getModel(OWNER), "opus");
+    assert.equal(env.bridge.getSessionId(OWNER), "session-1");
+  });
+
+  it("accepts a model that is not on the buttons", async () => {
+    await env.command("/model claude-opus-4-8");
+    assert.equal(env.bridge.getModel(OWNER), "claude-opus-4-8");
+  });
+});
+
+describe("worker - /new", () => {
+  it("says when it stopped something running in the background", async () => {
+    await env.message({ text: "start the server" });
+    const call = await env.sdk.started(1);
+    call.session.emit({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "a" }] });
+    call.finish();
+    await until(() => !env.bridge.isProcessing(OWNER), "the reply");
+    await env.command("/new");
+    await until(() => env.texts().some((t) => /1 background task/.test(t)), "the notice");
+    assert.equal(call.session.closed, true);
+  });
+});
+
+describe("worker - asking the user", () => {
+  const signal = new AbortController().signal;
+
+  it("shows a long command in full, with the buttons on the last part", async () => {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    const command = Array.from({ length: 900 }, (_, i) => `echo line-${i} && true`).join("\n");
+    const decision = call.options.canUseTool("Bash", { command }, { signal });
+    await until(() => env.buttons().some((b) => b.text === "Approve"), "the approval buttons");
+    const shown = env.texts().join("\n");
+    assert.ok(env.texts().every((t) => t.length <= 4096));
+    for (const i of [0, 450, 899]) assert.ok(shown.includes(`echo line-${i} &amp;&amp; true`), `line ${i} is shown`);
+    await env.press(env.buttons().find((b) => b.text === "Approve")!.callback_data);
+    assert.equal((await decision).behavior, "allow");
+    call.finish();
+  });
+
+  it("doesn't pick an answer when the user doesn't reply in time", async () => {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const question = { question: "Delete it?", header: "Confirm", options: [{ label: "Yes", description: "" }, { label: "No", description: "" }], multiSelect: false };
+      const decision = call.options.canUseTool("AskUserQuestion", { questions: [question] }, { signal });
+      for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+      mock.timers.tick(3 * 60 * 60 * 1000);
+      assert.equal((await decision).behavior, "deny");
+    } finally {
+      mock.timers.reset();
+    }
+    call.finish();
+  });
+});
+
+describe("worker - /preview", () => {
+  const TOKEN = "2abcDEFghiJKLmnoPQRstuVWXyz_1234567890abcdefghijk";
+
+  afterEach(() => { config.NGROK_AUTH_TOKEN = undefined; });
+
+  it("opens the tunnel itself once Claude has started the server", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview");
+    const call = await env.sdk.started(1);
+    assert.doesNotMatch(call.prompt, /config\.json|NGROK_AUTH_TOKEN/, "Claude has no business in Clautel's config");
+    call.finish("The server is up.\n\nPREVIEW_PORT=4321");
+    await until(() => env.texts().some((t) => t.includes("https://demo.ngrok.example")), "the link");
+    assert.deepEqual([...env.openPorts], [4321]);
+    assert.ok(env.texts().some((t) => t.includes("The server is up.")));
+    assert.ok(!env.texts().some((t) => t.includes("PREVIEW_PORT")));
+
+    await env.command("/new");
+    assert.deepEqual([...env.openPorts], [], "/new stops the server, so the tunnel goes too");
+  });
+
+  it("opens nothing when the server didn't start", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview");
+    (await env.sdk.started(1)).finish("There is no dev server in this project.");
+    await until(() => env.texts().some((t) => t.includes("no dev server")), "the reply");
+    assert.equal(env.openPorts.size, 0);
+  });
+
+  it("asks for a missing ngrok token first", async () => {
+    await env.command("/preview");
+    assert.ok(env.texts().some((t) => t.includes("ngrok auth token")));
+    assert.equal(env.sdk.calls.length, 0);
+    await env.message({ text: TOKEN });
+    (await env.sdk.started(1)).finish("PREVIEW_PORT=4321");
+    await until(() => env.openPorts.has(4321), "the tunnel");
+  });
+
+  it("keeps a tunnel to the user's own server open after /new", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview 3000");
+    await env.command("/new");
+    assert.deepEqual([...env.openPorts], [3000]);
   });
 });

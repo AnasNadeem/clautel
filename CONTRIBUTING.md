@@ -32,8 +32,14 @@ npx tsx src/cli.ts start
 |---|---|
 | `src/daemon.ts` | Main process — starts manager bot, restores workers, health checks |
 | `src/manager.ts` | Manager bot — `/add`, `/remove`, `/bots` commands |
+| `src/workers.ts` | Runs the worker bots — one connection to Telegram per bot, which reconnects by itself |
+| `src/telegram.ts` | Creates bots — request timeouts, and sending replies again after an outage |
+| `src/service.ts` | The launchd and systemd service files |
 | `src/worker.ts` | Worker bot — handles user messages, photos, documents, tool approvals |
-| `src/claude.ts` | Claude bridge — wraps the Claude Agent SDK `query()` call |
+| `src/claude.ts` | Claude bridge — sessions, models and permissions for each chat |
+| `src/session.ts` | Live session — one long-running Claude process per chat |
+| `src/turn.ts` | Turns Claude's messages into status updates, streamed text and results |
+| `src/env.ts` | The environment Claude's process runs in |
 | `src/license.ts` | License validation — HMAC checksums, Ed25519 signed tokens, grace logic |
 | `src/config.ts` | Config loader — reads env vars and `~/.clautel/config.json` |
 | `src/store.ts` | Bot persistence — saves/loads worker bot configs to `bots.json` |

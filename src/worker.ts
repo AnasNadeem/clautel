@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Bot, InlineKeyboard, Context } from "grammy";
+import { InlineKeyboard, type Bot, type Context } from "grammy";
+import { createBot } from "./telegram.js";
 import { config, DATA_DIR } from "./config.js";
-import { ClaudeBridge, AVAILABLE_MODELS } from "./claude.js";
+import { ClaudeBridge } from "./claude.js";
 import type { BotConfig } from "./store.js";
 import { TunnelManager, parsePort } from "./tunnel.js";
 import {
@@ -11,7 +12,7 @@ import {
   formatToolCall,
   escapeHtml,
 } from "./formatter.js";
-import type { AskUserQuestion } from "./claude.js";
+import type { AskUserQuestion, Approval } from "./claude.js";
 import { logUser, logStream, logResult, logError } from "./log.js";
 import { checkLicenseForQuery, getPaymentUrl, detectClaudePlan, getLicensePlan } from "./license.js";
 import { ScheduleManager, parseScheduleWithClaude, generateScheduleId } from "./scheduler.js";
@@ -48,12 +49,12 @@ const FEEDBACK_FORM_URL = "https://forms.gle/5r3j1uqK4YP7KWSA9";
 const NGROK_SETUP_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes to paste ngrok token
 
 export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelManager: TunnelManager, scheduleManager: ScheduleManager): Bot {
-  const bot = new Bot(botConfig.token);
+  const bot = createBot(botConfig.token);
   const tag = botConfig.username;
 
   const pendingApprovals = new Map<
     string,
-    { resolve: (result: "allow" | "always" | "deny") => void; timer: NodeJS.Timeout; description: string }
+    { resolve: (result: Approval) => void; timer: NodeJS.Timeout; description: string }
   >();
   const pendingPlanActions = new Map<
     string,
@@ -67,7 +68,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     number,
     { resolve: (answer: string) => void; timer: NodeJS.Timeout; question: string; msgId: number }
   >();
-  const pendingNgrokSetup = new Map<number, { port: number; timer: NodeJS.Timeout }>();
+  const pendingNgrokSetup = new Map<number, { port: number | null; timer: NodeJS.Timeout }>();
   const pendingScheduleConfirm = new Map<number, { schedule: Omit<Schedule, "id" | "createdAt" | "lastRunAt">; timer: NodeJS.Timeout }>();
   let approvalCounter = 0;
   let retryCounter = 0;
@@ -194,7 +195,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     "Send any text or photo to interact with Claude Code.\n\n" +
     "<b>Commands:</b>\n" +
     "/new — Start a fresh session (clears context)\n" +
-    "/model — Switch Claude model (Opus / Sonnet / Haiku)\n" +
+    "/model — Switch Claude model\n" +
     "/cost — Show token usage for the current session\n" +
     "/session — Get session ID to continue in CLI\n" +
     "/resume — Resume a CLI session in Telegram\n" +
@@ -235,8 +236,11 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     }
     const queueCleared = clearQueue(chatId);
     setRetryFiles(chatId, []);
+    const tasks = bridge.backgroundTaskCount(chatId);
     bridge.clearSession(chatId);
-    const extra = queueCleared > 0 ? ` ${queueCleared} queued message(s) discarded.` : "";
+    let extra = queueCleared > 0 ? ` ${queueCleared} queued message(s) discarded.` : "";
+    if (tasks > 0) extra += ` ${tasks} background task(s) stopped.`;
+    if (claudePreviews.delete(chatId) && (await tunnelManager.closeTunnel(chatId))) extra += " Preview closed.";
     await ctx.reply(`Session cleared.${extra} Send a message to start fresh.`);
   });
 
@@ -254,21 +258,31 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     );
   });
 
-  bot.command("model", async (ctx) => {
-    const current = bridge.getModel(ctx.chat.id);
-    const currentLabel =
-      AVAILABLE_MODELS.find((m) => m.id === current)?.label || current;
+  function modelLabel(modelId: string, models: Array<{ id: string; label: string }>): string {
+    return models.find((m) => m.id === modelId)?.label ?? modelId;
+  }
 
-    const keyboard = new InlineKeyboard();
-    for (const m of AVAILABLE_MODELS) {
-      const check = m.id === current ? " (current)" : "";
-      keyboard.text(`${m.label}${check}`, `model:${m.id}`).row();
+  bot.command("model", async (ctx) => {
+    const chatId = ctx.chat.id;
+    const typed = ctx.match?.trim();
+    if (typed) {
+      bridge.setModel(chatId, typed);
+      await ctx.reply(`Model set to <code>${escapeHtml(typed)}</code>. Your next message uses it.`, { parse_mode: "HTML" });
+      return;
     }
 
-    await ctx.reply(`Current model: <b>${currentLabel}</b>\n\nSelect a model:`, {
-      parse_mode: "HTML",
-      reply_markup: keyboard,
-    });
+    const models = await bridge.listModels();
+    const current = bridge.getModel(chatId);
+    const keyboard = new InlineKeyboard();
+    for (const m of models) {
+      keyboard.text(m.id === current ? `${m.label} (current)` : m.label, `model:${m.id}`).row();
+    }
+
+    await ctx.reply(
+      `Current model: <b>${escapeHtml(modelLabel(current, models))}</b>\n\n` +
+        "Select a model, or send <code>/model name</code> for another one:",
+      { parse_mode: "HTML", reply_markup: keyboard }
+    );
   });
 
   bot.command("cancel", async (ctx) => {
@@ -338,9 +352,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         return;
       }
 
-      const sessionFile = path.join(bridge.getProjectSessionsDir(), `${args}.jsonl`);
-      if (!fs.existsSync(sessionFile)) {
-        await ctx.reply("Session file not found. Make sure this session was created in the current project directory.");
+      if (!(await bridge.hasSession(args))) {
+        await ctx.reply("Session not found. Make sure this session was created in the current project directory.");
         return;
       }
 
@@ -353,7 +366,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       await ctx.reply(`Session resumed: <code>${args}</code>\n\nSend a message to continue.`, { parse_mode: "HTML" });
     } else {
       // List recent sessions
-      const sessions = bridge.listRecentSessions(8);
+      const sessions = await bridge.listRecentSessions(8);
       if (sessions.length === 0) {
         await ctx.reply("No CLI sessions found for this project directory.");
         return;
@@ -487,6 +500,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
   async function openTunnelAndNotify(chatId: number, port: number): Promise<void> {
     try {
+      tunnelManager.setAuthToken(config.NGROK_AUTH_TOKEN); // may have been entered in another bot
       const url = await tunnelManager.openTunnel(chatId, port);
       const keyboard = new InlineKeyboard().text("Close Preview", `tunnel:close:${chatId}`);
       await bot.api.sendMessage(
@@ -502,45 +516,50 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
   const PREVIEW_PROMPT =
     "Start the dev server for this project. Install any missing dependencies if needed. " +
     "If you encounter errors, fix them and retry.\n\n" +
-    "Once the server is running, expose it publicly using ngrok. " +
-    "Install ngrok CLI if it's not already installed (e.g. `brew install ngrok` or `npm install -g ngrok`). " +
-    `The ngrok auth token is stored in the NGROK_AUTH_TOKEN environment variable or in the project's config file at ${CONFIG_FILE}.\n\n` +
-    "Run: ngrok http <PORT> (where PORT is the dev server port).\n" +
-    "Share the public ngrok URL in your response so I can open it on my phone.";
+    // A process started with "&" would escape the session, and survive /new
+    "Start it with the Bash tool's run_in_background option, never with & or nohup, " +
+    "and check that it answers requests.\n\n" +
+    "Don't expose it publicly yourself. Clautel opens a public link to it and sends me that. " +
+    "For this, once the server is running, end your reply with this line, with the port it listens on:\n" +
+    "PREVIEW_PORT=3000";
+
+  /** Chats whose tunnel leads to a server that Claude started, and that /new stops. */
+  const claudePreviews = new Set<number>();
+
+  function startPreview(chatId: number): void {
+    logUser("[preview] start dev server", tag);
+    handlePrompt(chatId, PREVIEW_PROMPT, (text) => bot.api.sendMessage(chatId, text));
+  }
 
   bot.command("preview", async (ctx) => {
     const chatId = ctx.chat.id;
     const arg = ctx.match?.trim();
-
-    // Explicit port: bot opens ngrok tunnel directly (fast, no Claude needed)
-    if (arg) {
-      // Check ngrok token for direct tunnel
-      if (!config.NGROK_AUTH_TOKEN) {
-        const timer = setTimeout(() => {
-          pendingNgrokSetup.delete(chatId);
-        }, NGROK_SETUP_TIMEOUT_MS);
-        pendingNgrokSetup.set(chatId, { port: parsePort(arg) || 0, timer });
-        await ctx.reply(
-          "To use live preview, you need an ngrok auth token.\n\n" +
-          "1. Sign up at https://ngrok.com (free)\n" +
-          "2. Copy your token from: https://dashboard.ngrok.com/get-started/your-authtoken\n\n" +
-          "Paste your token here:"
-        );
-        return;
-      }
-
-      const port = parsePort(arg);
-      if (!port) {
-        await ctx.reply("Invalid port. Examples:\n/preview 3000\n/preview localhost:3000");
-        return;
-      }
-      await openTunnelAndNotify(chatId, port);
+    const port = arg ? parsePort(arg) : null;
+    if (arg && !port) {
+      await ctx.reply("Invalid port. Examples:\n/preview 3000\n/preview localhost:3000");
       return;
     }
 
-    // No port: Claude starts the dev server and sets up ngrok
-    logUser("[preview] auto-start dev server + ngrok", tag);
-    handlePrompt(chatId, PREVIEW_PROMPT, (text) => ctx.reply(text));
+    if (!config.NGROK_AUTH_TOKEN) {
+      const timer = setTimeout(() => {
+        pendingNgrokSetup.delete(chatId);
+      }, NGROK_SETUP_TIMEOUT_MS);
+      pendingNgrokSetup.set(chatId, { port, timer });
+      await ctx.reply(
+        "To use live preview, you need an ngrok auth token.\n\n" +
+        "1. Sign up at https://ngrok.com (free)\n" +
+        "2. Copy your token from: https://dashboard.ngrok.com/get-started/your-authtoken\n\n" +
+        "Paste your token here:"
+      );
+      return;
+    }
+
+    if (port) {
+      claudePreviews.delete(chatId);
+      await openTunnelAndNotify(chatId, port);
+    } else {
+      startPreview(chatId);
+    }
   });
 
   bot.command("close", async (ctx) => {
@@ -549,8 +568,137 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     if (closed) {
       await ctx.reply("Preview tunnel closed.");
     } else {
-      await ctx.reply("No active preview. If Claude started ngrok, tell Claude to stop it.");
+      await ctx.reply("No active preview.");
     }
+  });
+
+  /** Send Claude's Markdown as one or more Telegram messages. */
+  async function sendMarkdown(chatId: number, markdown: string): Promise<void> {
+    for (const part of splitMessage(claudeToTelegram(markdown))) {
+      try {
+        await bot.api.sendMessage(chatId, part || "Done.", { parse_mode: "HTML" });
+      } catch {
+        await bot.api.sendMessage(chatId, part || "Done.").catch(() => {});
+      }
+    }
+  }
+
+  async function askPlanApproval(chatId: number, plan?: string): Promise<boolean> {
+    if (plan) await sendMarkdown(chatId, plan);
+
+    const requestId = String(++approvalCounter);
+    const keyboard = new InlineKeyboard()
+      .text("Approve Plan", `plan:approve:${requestId}`)
+      .row()
+      .text("Reject Plan", `plan:reject:${requestId}`);
+
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingPlanActions.delete(requestId);
+        resolve(false);
+      }, APPROVAL_TIMEOUT_MS);
+
+      pendingPlanActions.set(requestId, { resolve, timer });
+
+      bot.api
+        .sendMessage(chatId, "<b>Approve this plan?</b>", { parse_mode: "HTML", reply_markup: keyboard })
+        .catch(() => {
+          clearTimeout(timer);
+          pendingPlanActions.delete(requestId);
+          resolve(false);
+        });
+    });
+  }
+
+  /** Resolves to null when a question stays unanswered. Claude should not act on a guess. */
+  async function askQuestions(chatId: number, questions: AskUserQuestion[]): Promise<Record<string, string> | null> {
+    const answers: Record<string, string> = {};
+
+    for (const q of questions) {
+      const requestId = String(++approvalCounter);
+
+      const keyboard = new InlineKeyboard();
+      q.options.forEach((opt, optIdx) => {
+        keyboard.text(opt.label, `answer:${requestId}:${optIdx}`);
+        keyboard.row();
+      });
+      keyboard.text("Other…", `answer:${requestId}:other`);
+
+      const answer = await new Promise<string>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingAnswers.delete(requestId);
+          resolve("");
+        }, APPROVAL_TIMEOUT_MS);
+
+        pendingAnswers.set(requestId, { resolve, timer, options: q.options, question: q.question });
+
+        const desc = q.options.map((o) => `• <b>${escapeHtml(o.label)}</b> — ${escapeHtml(o.description)}`).join("\n");
+        bot.api
+          .sendMessage(
+            chatId,
+            `<b>${escapeHtml(q.header)}</b>\n${escapeHtml(q.question)}\n\n${desc}`,
+            { parse_mode: "HTML", reply_markup: keyboard }
+          )
+          .catch(() => {
+            clearTimeout(timer);
+            pendingAnswers.delete(requestId);
+            resolve("");
+          });
+      });
+      if (!answer) return null;
+      answers[q.question] = answer;
+    }
+    return answers;
+  }
+
+  async function askToolApproval(chatId: number, toolName: string, input: Record<string, unknown>): Promise<Approval> {
+    // Long commands take several messages. The buttons go on the last one, which
+    // needs room for the "[APPROVED]" added later.
+    const parts = splitMessage(formatToolCall(toolName, input), 4000);
+    const description = parts.pop()!;
+    const requestId = String(++approvalCounter);
+    const keyboard = new InlineKeyboard()
+      .text("Approve", `approve:${requestId}`)
+      .text(
+        toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
+        `alwaysallow:${requestId}`
+      )
+      .row()
+      .text("Deny", `deny:${requestId}`);
+
+    try {
+      for (const part of parts) await bot.api.sendMessage(chatId, part, { parse_mode: "HTML" });
+    } catch {
+      return "deny"; // never ask about a command that isn't shown in full
+    }
+
+    return new Promise<Approval>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingApprovals.delete(requestId);
+        resolve("deny");
+      }, APPROVAL_TIMEOUT_MS);
+
+      pendingApprovals.set(requestId, { resolve, timer, description });
+
+      bot.api
+        .sendMessage(chatId, description, { parse_mode: "HTML", reply_markup: keyboard })
+        .catch(() => {
+          clearTimeout(timer);
+          pendingApprovals.delete(requestId);
+          resolve("deny");
+        });
+    });
+  }
+
+  // For turns Claude starts by itself: a cron job fired or a background task ended
+  bridge.setBackgroundCallbacks({
+    onResult: (chatId, text) => {
+      logStream(text, tag);
+      void sendMarkdown(chatId, `**Background update**\n\n${text}`);
+    },
+    onToolApproval: askToolApproval,
+    onAskUser: askQuestions,
+    onPlanApproval: askPlanApproval,
   });
 
   function handlePrompt(chatId: number, prompt: string, replyFn: (text: string) => Promise<{ message_id: number }>, senderTag?: string, files: string[] = []) {
@@ -697,172 +845,31 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         scheduleEdit();
       };
 
-      const onPlanApproval = async (planFileContent?: string): Promise<boolean> => {
-        // Cancel any pending debounce edit so thinkingMsgId doesn't flash stale content
-        if (editTimer) {
-          clearTimeout(editTimer);
-          editTimer = null;
+      // Pause streaming while the user decides: cancel pending edits and clear the
+      // draft ghost bubble, so it doesn't cover the buttons
+      const whilePaused = async <T>(ask: () => Promise<T>): Promise<T> => {
+        if (editTimer) { clearTimeout(editTimer); editTimer = null; }
+        if (draftActive) {
+          await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
         }
+        const answer = await ask();
+        if (draftActive) draftId++; // fresh draft for what is streamed next
+        return answer;
+      };
 
-        // Save preamble before clearing buffer
-        const preamble = buffer.trim();
+      const onPlanApproval = async (plan?: string): Promise<boolean> => {
+        // Without a plan, show what Claude wrote so far
+        const shown = plan?.trim() || buffer.trim();
         buffer = "";
         currentActivity = "";
-
-        // Clear display before sending plan as real messages
-        if (draftActive) {
-          await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
-        } else {
-          await doEdit();
-        }
-
-        // Combine preamble with the plan file Claude wrote
-        const planBody = planFileContent?.trim() ?? "";
-        const fullPlan = planBody || preamble;
-
-        if (fullPlan) {
-          const html = claudeToTelegram(fullPlan);
-          const parts = splitMessage(html);
-          for (const part of parts) {
-            try {
-              await bot.api.sendMessage(chatId, part, { parse_mode: "HTML" });
-            } catch {
-              await bot.api.sendMessage(chatId, part).catch(() => {});
-            }
-          }
-        }
-
+        if (!draftActive) await doEdit();
         currentActivity = "Waiting for plan approval...";
-
-        const requestId = String(++approvalCounter);
-        const keyboard = new InlineKeyboard()
-          .text("Approve Plan", `plan:approve:${requestId}`)
-          .row()
-          .text("Reject Plan", `plan:reject:${requestId}`);
-
-        const approved = await new Promise<boolean>((resolve) => {
-          const timer = setTimeout(() => {
-            pendingPlanActions.delete(requestId);
-            resolve(false);
-          }, APPROVAL_TIMEOUT_MS);
-
-          pendingPlanActions.set(requestId, { resolve, timer });
-
-          bot.api
-            .sendMessage(chatId, "<b>Approve this plan?</b>", {
-              parse_mode: "HTML",
-              reply_markup: keyboard,
-            })
-            .catch(() => {
-              clearTimeout(timer);
-              pendingPlanActions.delete(requestId);
-              resolve(false);
-            });
-        });
-
-        // Fresh draft ID for the next streaming segment after approval
-        if (draftActive) draftId++;
-        return approved;
+        return whilePaused(() => askPlanApproval(chatId, shown));
       };
 
-      const onAskUser = async (questions: AskUserQuestion[]): Promise<Record<string, string>> => {
-        // Pause streaming: cancel pending edits and clear draft ghost bubble
-        // so it doesn't overwrite the inline keyboard buttons
-        if (editTimer) { clearTimeout(editTimer); editTimer = null; }
-        if (draftActive) {
-          await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
-        }
-
-        const answers: Record<string, string> = {};
-
-        for (let i = 0; i < questions.length; i++) {
-          const q = questions[i];
-          const requestId = String(++approvalCounter);
-
-          const keyboard = new InlineKeyboard();
-          q.options.forEach((opt, optIdx) => {
-            keyboard.text(opt.label, `answer:${requestId}:${optIdx}`);
-            keyboard.row();
-          });
-          keyboard.text("Other…", `answer:${requestId}:other`);
-
-          const answer = await new Promise<string>((resolve) => {
-            const timer = setTimeout(() => {
-              pendingAnswers.delete(requestId);
-              resolve(q.options[0]?.label || "");
-            }, APPROVAL_TIMEOUT_MS);
-
-            pendingAnswers.set(requestId, { resolve, timer, options: q.options, question: q.question });
-
-            const desc = q.options.map((o) => `• <b>${escapeHtml(o.label)}</b> — ${escapeHtml(o.description)}`).join("\n");
-            bot.api
-              .sendMessage(
-                chatId,
-                `<b>${escapeHtml(q.header)}</b>\n${escapeHtml(q.question)}\n\n${desc}`,
-                { parse_mode: "HTML", reply_markup: keyboard }
-              )
-              .catch(() => {
-                clearTimeout(timer);
-                pendingAnswers.delete(requestId);
-                resolve(q.options[0]?.label || "");
-              });
-          });
-
-          answers[q.question] = answer;
-        }
-
-        // Fresh draft ID for the next streaming segment after answers
-        if (draftActive) draftId++;
-        return answers;
-      };
-
-      const onToolApproval = async (
-        toolName: string,
-        input: Record<string, unknown>
-      ): Promise<"allow" | "always" | "deny"> => {
-        // Pause streaming: cancel pending edits and clear draft ghost bubble
-        // so it doesn't overwrite the inline keyboard buttons
-        if (editTimer) { clearTimeout(editTimer); editTimer = null; }
-        if (draftActive) {
-          await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
-        }
-
-        const result = await new Promise<"allow" | "always" | "deny">((resolve) => {
-          const requestId = String(++approvalCounter);
-
-          const timer = setTimeout(() => {
-            pendingApprovals.delete(requestId);
-            resolve("deny");
-          }, APPROVAL_TIMEOUT_MS);
-
-          const description = formatToolCall(toolName, input);
-
-          pendingApprovals.set(requestId, { resolve, timer, description });
-          const keyboard = new InlineKeyboard()
-            .text("Approve", `approve:${requestId}`)
-            .text(
-              toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
-              `alwaysallow:${requestId}`
-            )
-            .row()
-            .text("Deny", `deny:${requestId}`);
-
-          bot.api
-            .sendMessage(chatId, description, {
-              parse_mode: "HTML",
-              reply_markup: keyboard,
-            })
-            .catch(() => {
-              clearTimeout(timer);
-              pendingApprovals.delete(requestId);
-              resolve("deny");
-            });
-        });
-
-        // Fresh draft ID for the next streaming segment after approval
-        if (draftActive) draftId++;
-        return result;
-      };
+      const onAskUser = (questions: AskUserQuestion[]) => whilePaused(() => askQuestions(chatId, questions));
+      const onToolApproval = (toolName: string, input: Record<string, unknown>) =>
+        whilePaused(() => askToolApproval(chatId, toolName, input));
 
       let responseHandled = false;
       let failed = false;
@@ -877,12 +884,12 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         clearInterval(typingInterval);
         if (editTimer) clearTimeout(editTimer);
 
-        const finalText = buffer || result.text || "Done.";
+        let finalText = buffer || result.text || "Done.";
+        const portLine = /^\W*PREVIEW_PORT=(\d+)\W*$/m;
+        const previewPort = prompt === PREVIEW_PROMPT ? parsePort(finalText.match(portLine)?.[1] ?? "") : null;
+        if (previewPort) finalText = finalText.replace(portLine, "").trim() || "The dev server is running.";
 
         logStream(finalText, tag);
-
-        const html = claudeToTelegram(finalText);
-        const parts = splitMessage(html);
 
         if (draftActive) {
           // Clear the draft ghost bubble before sending real messages
@@ -898,16 +905,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           }
         }
 
-        for (const part of parts) {
-          try {
-            await bot.api.sendMessage(chatId, part || "Done.", {
-              parse_mode: "HTML",
-            });
-          } catch {
-            await bot.api
-              .sendMessage(chatId, part || "Done.")
-              .catch(() => {});
-          }
+        await sendMarkdown(chatId, finalText);
+        if (previewPort) {
+          claudePreviews.add(chatId);
+          await openTunnelAndNotify(chatId, previewPort);
         }
 
         const seconds = (result.durationMs / 1000).toFixed(1);
@@ -961,6 +962,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
       await bridge.sendMessage(chatId, effectivePrompt, {
         onStreamChunk,
+        onStreamReset: () => { buffer = ""; },
         onStatusUpdate,
         onToolApproval,
         onAskUser,
@@ -970,7 +972,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         onSessionReset: () => {
           bot.api.sendMessage(chatId, "Previous session not found. Starting a fresh session.").catch(() => {});
         },
-      }, { permissionMode: bridge.isYolo(chatId) ? "bypassPermissions" : "default" });
+      });
 
       // Done with the files, unless a newer message has already replaced them
       if (!failed && retryFiles.get(chatId) === files) setRetryFiles(chatId, []);
@@ -1011,7 +1013,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
   async function sendSessionHistory(chatId: number, sessionId: string): Promise<void> {
     try {
-      const history = bridge.getSessionHistory(sessionId, 10);
+      const history = await bridge.getSessionHistory(sessionId, 10);
       if (history.length === 0) return;
 
       let html = "<b>Conversation history:</b>\n\n";
@@ -1046,26 +1048,18 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       clearTimeout(ngrokSetup.timer);
       pendingNgrokSetup.delete(chatId);
       const token = ctx.message.text.trim();
-      if (!token) {
-        ctx.reply("No token provided. Use /preview <port> to try again.").catch(() => {});
+      if (/^[\w-]{20,}$/.test(token)) {
+        tunnelManager.setAuthToken(token);
+        saveNgrokToken(token);
+        config.NGROK_AUTH_TOKEN = token;
+        (async () => {
+          await bot.api.sendMessage(chatId, "Token saved!");
+          if (ngrokSetup.port) await openTunnelAndNotify(chatId, ngrokSetup.port);
+          else startPreview(chatId);
+        })().catch(() => {});
         return;
       }
-
-      // Save token and proceed
-      tunnelManager.setAuthToken(token);
-      saveNgrokToken(token);
-      config.NGROK_AUTH_TOKEN = token;
-      (async () => {
-        await bot.api.sendMessage(chatId, "Token saved!");
-        if (ngrokSetup.port) {
-          // Explicit port was given before token prompt
-          await openTunnelAndNotify(chatId, ngrokSetup.port);
-        } else {
-          // No port — Claude starts the dev server + ngrok
-          handlePrompt(chatId, PREVIEW_PROMPT, (text) => bot.api.sendMessage(chatId, text));
-        }
-      })().catch(() => {});
-      return;
+      // Not a token: the user moved on, so treat it as a normal message
     }
 
     // Check if waiting for a free-text answer to an AskUserQuestion
@@ -1217,13 +1211,12 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     if (modelMatch) {
       const modelId = modelMatch[1];
       const chatId = ctx.chat!.id;
-      const label =
-        AVAILABLE_MODELS.find((m) => m.id === modelId)?.label || modelId;
+      const label = modelLabel(modelId, await bridge.listModels());
 
       bridge.setModel(chatId, modelId);
 
       await ctx.editMessageText(
-        `Model switched to <b>${label}</b>\nSession reset — next message uses the new model.`,
+        `Model switched to <b>${escapeHtml(label)}</b>\nThe conversation continues. Your next message uses the new model.`,
         { parse_mode: "HTML" }
       ).catch(() => {});
       await ctx.answerCallbackQuery(`Switched to ${label}`).catch(() => {});
@@ -1360,7 +1353,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     clearTimeout(pending.timer);
     pendingApprovals.delete(requestId);
 
-    const result: "allow" | "always" | "deny" =
+    const result: Approval =
       action === "approve"     ? "allow"  :
       action === "alwaysallow" ? "always" :
                                  "deny";

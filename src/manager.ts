@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { Bot } from "grammy";
+import { createBot } from "./telegram.js";
 import { config } from "./config.js";
 import type { BotConfig } from "./store.js";
 import { getLicenseInfo, getPaymentUrl, getCustomerPortalUrl, detectClaudePlan, getPlanLabel, getLicensePlan, getBotLimit } from "./license.js";
@@ -9,7 +10,7 @@ import { loadSchedules } from "./scheduler.js";
 export interface ManagerCallbacks {
   startWorker: (botConfig: BotConfig) => Promise<void>;
   stopWorker: (botId: number) => Promise<void>;
-  getActiveWorkers: () => Map<number, { config: BotConfig }>;
+  getActiveWorkers: () => ReadonlyMap<number, { config: BotConfig }>;
 }
 
 interface ConversationState {
@@ -22,7 +23,7 @@ const CONVERSATION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const FEEDBACK_FORM_URL = "https://forms.gle/5r3j1uqK4YP7KWSA9";
 
 export function createManager(callbacks: ManagerCallbacks): Bot {
-  const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
+  const bot = createBot(config.TELEGRAM_BOT_TOKEN);
   const conversations = new Map<number, ConversationState>();
 
   bot.catch((err) => {
