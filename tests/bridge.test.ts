@@ -43,6 +43,17 @@ describe("ClaudeBridge - system prompt", () => {
     await done;
     assert.deepEqual(sdk.calls[0].options.systemPrompt, { type: "preset", preset: "claude_code" });
   });
+
+  it("explains in group chats how to tell people apart", async () => {
+    const { sdk, bridge } = setup();
+    const GROUP = -200; // Telegram group IDs are negative
+    const done = bridge.sendMessage(GROUP, "[from @kim]: hi", callbacks());
+    (await sdk.started(1)).finish();
+    await done;
+    const prompt = sdk.calls[0].options.systemPrompt as { preset: string; append?: string };
+    assert.equal(prompt.preset, "claude_code");
+    assert.match(prompt.append ?? "", /\[from @username\]/);
+  });
 });
 
 describe("ClaudeBridge - scheduled (isolated) runs", () => {
