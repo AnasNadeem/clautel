@@ -33,7 +33,7 @@ Everything lives in `~/.clautel/` (directory mode `0700`):
 | `state-{botId}.json` | Chat session IDs, token counts, model selection | `0600` |
 | `app.log` | Daemon logs (rotated at 5 MB, keeps 3 rotations) | default |
 
-Temporary files (downloaded photos/documents) go to `os.tmpdir()/clautel-{botId}/` and are cleaned up after each query.
+Temporary files (downloaded photos/documents) go to `os.tmpdir()/clautel-{botId}/` and are deleted once Claude has finished with the message they came with. If that request fails, they are kept so you can tap Retry, and deleted when you send another message, use `/new`, or restart the daemon.
 
 ## How to Verify
 

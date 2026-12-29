@@ -130,7 +130,6 @@ async function main() {
       console.error(`[scheduler] Worker ${botId} not found for schedule ${scheduleId}`);
       return;
     }
-    worker.bridge.clearSession(chatId);
     await worker.bridge.sendMessage(chatId, prompt, {
       onResult: async (result) => {
         const text = result.text || "Task completed.";
@@ -153,7 +152,7 @@ async function main() {
       onAskUser: async () => ({}),
       onPlanApproval: async () => true,
       onSessionReset: () => {},
-    }, "bypassPermissions", 25);
+    }, { permissionMode: "bypassPermissions", maxTurns: 25, isolated: true });
   });
 
   // Detect Claude plan

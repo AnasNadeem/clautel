@@ -57,6 +57,16 @@ export interface SendCallbacks {
   onSessionReset?: () => void;
 }
 
+export interface SendOptions {
+  permissionMode?: "default" | "bypassPermissions";
+  maxTurns?: number;
+  /**
+   * Run in a session of its own (scheduled tasks). The chat's session, token
+   * count and busy state are left alone, so the user can keep chatting.
+   */
+  isolated?: boolean;
+}
+
 export const AVAILABLE_MODELS = [
   { id: "claude-opus-4-6", label: "Opus 4.6" },
   { id: "claude-sonnet-4-6", label: "Sonnet 4.6" },
@@ -147,6 +157,17 @@ function toolStatusDetail(toolName: string, input: Record<string, unknown>): str
   }
 }
 
+// Claude Code cuts session folder names at this length and appends a hash
+const MAX_PROJECT_KEY_LENGTH = 200;
+
+/**
+ * What "Always Allow" remembers. For Bash that is the exact command: allowing
+ * `npm test` must not also allow `rm -rf`. Other tools are allowed by name.
+ */
+function approvalKey(toolName: string, input: Record<string, unknown>): string {
+  return toolName === "Bash" ? `Bash:${String(input.command ?? "")}` : toolName;
+}
+
 interface PersistedState {
   sessions: Record<string, string>;
   sessionTokens: Record<string, TokenUsage>;
@@ -162,16 +183,22 @@ export class ClaudeBridge {
   private sessions = new Map<number, string>();
   private sessionTokens = new Map<number, TokenUsage>();
   private activeAborts = new Map<number, AbortController>();
+  private scheduledAborts = new Map<number, Set<AbortController>>();
   private selectedModels = new Map<number, string>();
   private lastQueryEnd = new Map<number, number>();
   private lastPrompts = new Map<number, string>();
-  private sessionApprovedTools = new Map<number, Set<string>>();
+  private sessionApprovals = new Map<number, Set<string>>(); // see approvalKey()
   private yoloChats = new Set<number>();
   // Strip CLAUDECODE env var once so SDK subprocesses don't refuse to start
   // when the daemon is launched from within a Claude Code session.
   private readonly cleanEnv: Record<string, string | undefined>;
 
-  constructor(botId: number, workingDir: string, tag: string) {
+  constructor(
+    botId: number,
+    workingDir: string,
+    tag: string,
+    private readonly runQuery: typeof query = query // replaced in tests
+  ) {
     this.botId = botId;
     this.workingDir = workingDir;
     this.tag = tag;
@@ -236,7 +263,7 @@ export class ClaudeBridge {
   clearSession(chatId: number): void {
     this.sessions.delete(chatId);
     this.sessionTokens.delete(chatId);
-    this.sessionApprovedTools.delete(chatId);
+    this.sessionApprovals.delete(chatId);
     this.yoloChats.delete(chatId);
     this.saveState();
   }
@@ -270,13 +297,31 @@ export class ClaudeBridge {
   setSessionId(chatId: number, sessionId: string): void {
     this.sessions.set(chatId, sessionId);
     this.sessionTokens.delete(chatId);
-    this.sessionApprovedTools.delete(chatId);
+    this.sessionApprovals.delete(chatId);
     this.saveState();
   }
 
+  /** The folder where Claude Code keeps this project's sessions. */
   getProjectSessionsDir(): string {
-    const projectKey = this.workingDir.replace(/[\\/]/g, "-");
-    return path.join(os.homedir(), ".claude", "projects", projectKey);
+    const configDir = this.cleanEnv.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+    const projectsDir = path.join(configDir, "projects");
+
+    // Claude Code names the folder after the real path, with every character
+    // that isn't a letter or digit replaced by "-".
+    let realDir = this.workingDir;
+    try {
+      realDir = fs.realpathSync(this.workingDir);
+    } catch {}
+    const projectKey = realDir.normalize("NFC").replace(/[^a-zA-Z0-9]/g, "-");
+    if (projectKey.length <= MAX_PROJECT_KEY_LENGTH) return path.join(projectsDir, projectKey);
+
+    // The hash differs between the CLI and the SDK, so match on the part before it.
+    const prefix = `${projectKey.slice(0, MAX_PROJECT_KEY_LENGTH)}-`;
+    try {
+      const match = fs.readdirSync(projectsDir).find((name) => name.startsWith(prefix));
+      if (match) return path.join(projectsDir, match);
+    } catch {}
+    return path.join(projectsDir, prefix);
   }
 
   listRecentSessions(limit = 10): Array<{ sessionId: string; modifiedAt: Date; promptPreview: string }> {
@@ -393,6 +438,15 @@ export class ClaudeBridge {
     return false;
   }
 
+  /** Stop this chat's scheduled tasks that are running now. Returns how many. */
+  cancelScheduledRuns(chatId: number): number {
+    const controllers = this.scheduledAborts.get(chatId);
+    if (!controllers) return 0;
+    for (const controller of controllers) controller.abort();
+    this.scheduledAborts.delete(chatId);
+    return controllers.size;
+  }
+
   isCoolingDown(chatId: number): boolean {
     const last = this.lastQueryEnd.get(chatId);
     if (!last) return false;
@@ -412,22 +466,35 @@ export class ClaudeBridge {
       controller.abort();
     }
     this.activeAborts.clear();
+    for (const chatId of [...this.scheduledAborts.keys()]) this.cancelScheduledRuns(chatId);
   }
 
   getTempDir(): string {
     return path.join(os.tmpdir(), `clautel-${this.botId}`);
   }
 
+  /** Save a downloaded file in a folder of its own, so equal names don't clash. */
+  saveTempFile(fileName: string, data: Buffer): string {
+    fs.mkdirSync(this.getTempDir(), { recursive: true, mode: 0o700 });
+    const dir = fs.mkdtempSync(path.join(this.getTempDir(), "msg-"));
+    const filePath = path.join(dir, fileName);
+    fs.writeFileSync(filePath, data, { mode: 0o600 });
+    return filePath;
+  }
+
+  /** Delete files from saveTempFile() that are no longer needed. */
+  discardTempFiles(files: string[]): void {
+    for (const file of files) {
+      try {
+        fs.rmSync(path.dirname(file), { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  /** Delete every temp file of this bot, including leftovers from a crash. */
   cleanupTempFiles(): void {
     try {
-      const tmpDir = this.getTempDir();
-      if (fs.existsSync(tmpDir)) {
-        const files = fs.readdirSync(tmpDir);
-        for (const f of files) {
-          fs.unlinkSync(path.join(tmpDir, f));
-        }
-        fs.rmdirSync(tmpDir);
-      }
+      fs.rmSync(this.getTempDir(), { recursive: true, force: true });
     } catch {}
   }
 
@@ -435,16 +502,20 @@ export class ClaudeBridge {
     chatId: number,
     prompt: string,
     callbacks: SendCallbacks,
-    permissionMode: "default" | "bypassPermissions" = "default",
-    maxTurns?: number
+    { permissionMode = "default", maxTurns, isolated = false }: SendOptions = {}
   ): Promise<void> {
     // Secondary anti-bypass license check
     if (!checkLicenseForQuery().allowed) throw new Error("License required");
 
     const abortController = new AbortController();
-    this.activeAborts.set(chatId, abortController);
+    if (isolated) {
+      const running = this.scheduledAborts.get(chatId) ?? new Set();
+      this.scheduledAborts.set(chatId, running.add(abortController));
+    } else {
+      this.activeAborts.set(chatId, abortController);
+    }
 
-    const sessionId = this.sessions.get(chatId);
+    const sessionId = isolated ? undefined : this.sessions.get(chatId);
     let hasStreamedText = false;
 
     let wordIdx = Math.floor(Math.random() * THINKING_WORDS.length);
@@ -464,7 +535,7 @@ export class ClaudeBridge {
 
       let lastWrittenFilePath: string | null = null;
 
-      const q = query({
+      const q = this.runQuery({
         prompt,
         options: {
           env: this.cleanEnv,
@@ -472,6 +543,8 @@ export class ClaudeBridge {
           model,
           includePartialMessages: true,
           permissionMode,
+          // Without this the SDK sends a minimal prompt instead of Claude Code's
+          systemPrompt: { type: "preset", preset: "claude_code" },
           settingSources: ['user', 'project', 'local'],
           ...(maxTurns ? { maxTurns } : {}),
           ...(sessionId ? { resume: sessionId } : {}),
@@ -560,8 +633,9 @@ export class ClaudeBridge {
               return { behavior: "allow" as const, updatedInput: input };
             }
 
-            // Check if user already approved this tool for the session
-            if (this.sessionApprovedTools.get(chatId)?.has(toolName)) {
+            // Check if user already approved this for the session
+            const approval = approvalKey(toolName, inp);
+            if (this.sessionApprovals.get(chatId)?.has(approval)) {
               logTool(`${toolName} (session-approved)`, detail, this.tag);
               callbacks.onStatusUpdate(formatToolStatus(toolName, statusDetail));
               return { behavior: "allow" as const, updatedInput: input };
@@ -584,10 +658,10 @@ export class ClaudeBridge {
             ]);
 
             if (result === "always") {
-              if (!this.sessionApprovedTools.has(chatId)) {
-                this.sessionApprovedTools.set(chatId, new Set());
+              if (!this.sessionApprovals.has(chatId)) {
+                this.sessionApprovals.set(chatId, new Set());
               }
-              this.sessionApprovedTools.get(chatId)!.add(toolName);
+              this.sessionApprovals.get(chatId)!.add(approval);
             }
 
             logApproval(toolName, result, this.tag);
@@ -615,7 +689,7 @@ export class ClaudeBridge {
           if (sessionId && message.session_id !== sessionId) {
             callbacks.onSessionReset?.();
           }
-          this.sessions.set(chatId, message.session_id);
+          if (!isolated) this.sessions.set(chatId, message.session_id);
         } else if (message.type === "stream_event") {
           const event = message.event as Record<string, unknown>;
           if (event.type === "content_block_start") {
@@ -665,14 +739,16 @@ export class ClaudeBridge {
               cacheReadTokens: rawUsage?.cache_read_input_tokens || 0,
             };
 
-            const prev = this.sessionTokens.get(chatId) || { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
-            this.sessionTokens.set(chatId, {
-              inputTokens: prev.inputTokens + usage.inputTokens,
-              outputTokens: prev.outputTokens + usage.outputTokens,
-              cacheCreationTokens: prev.cacheCreationTokens + usage.cacheCreationTokens,
-              cacheReadTokens: prev.cacheReadTokens + usage.cacheReadTokens,
-            });
-            this.saveState();
+            if (!isolated) {
+              const prev = this.sessionTokens.get(chatId) || { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
+              this.sessionTokens.set(chatId, {
+                inputTokens: prev.inputTokens + usage.inputTokens,
+                outputTokens: prev.outputTokens + usage.outputTokens,
+                cacheCreationTokens: prev.cacheCreationTokens + usage.cacheCreationTokens,
+                cacheReadTokens: prev.cacheReadTokens + usage.cacheReadTokens,
+              });
+              this.saveState();
+            }
 
             let resultText = msg.result as string || "";
 
@@ -705,9 +781,15 @@ export class ClaudeBridge {
       }
     } finally {
       clearInterval(thinkingInterval);
-      this.activeAborts.delete(chatId);
-      this.lastQueryEnd.set(chatId, Date.now());
-      this.cleanupTempFiles();
+      if (isolated) {
+        const running = this.scheduledAborts.get(chatId);
+        running?.delete(abortController);
+        if (running?.size === 0) this.scheduledAborts.delete(chatId);
+      } else {
+        // After /cancel, a newer query may already have taken this slot
+        if (this.activeAborts.get(chatId) === abortController) this.activeAborts.delete(chatId);
+        this.lastQueryEnd.set(chatId, Date.now());
+      }
     }
   }
 }
