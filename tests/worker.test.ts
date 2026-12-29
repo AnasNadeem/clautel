@@ -1,0 +1,158 @@
+import { describe, it, beforeEach, afterEach, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { isolateHome, activateTestLicense, fakeQuery, until } from "./helpers.js";
+
+const { home, restore } = isolateHome("clautel-worker-test-");
+const { ClaudeBridge } = await import("../src/claude.js");
+const { createWorker } = await import("../src/worker.js");
+const { TunnelManager } = await import("../src/tunnel.js");
+const { ScheduleManager } = await import("../src/scheduler.js");
+await activateTestLicense();
+
+const OWNER = 999;
+const realFetch = globalThis.fetch;
+
+after(() => {
+  globalThis.fetch = realFetch;
+  restore();
+});
+
+/** A real worker bot whose Telegram calls are recorded instead of sent. */
+function setup(options?: Parameters<typeof fakeQuery>[0]) {
+  const sdk = fakeQuery(options);
+  const bridge = new ClaudeBridge(7, home, "test_bot", sdk.query);
+  const bot = createWorker(
+    { id: 7, token: "7:TEST", username: "test_bot", workingDir: home } as never,
+    bridge,
+    new TunnelManager(undefined),
+    new ScheduleManager(async () => {})
+  );
+  bot.botInfo = { id: 7, is_bot: true, first_name: "t", username: "test_bot" } as never;
+
+  const sent: Array<{ method: string; payload: Record<string, any> }> = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    sent.push({ method, payload: payload as Record<string, any> });
+    if (method === "getFile") return { ok: true, result: { file_id: "f", file_unique_id: "u", file_path: "docs/file.txt" } } as never;
+    return { ok: true, result: { message_id: sent.length } } as never;
+  });
+  globalThis.fetch = (async () => new Response("file contents")) as typeof fetch;
+
+  let updateId = 0;
+  const from = { id: OWNER, is_bot: false, first_name: "Owner" };
+  const chat = { id: OWNER, type: "private", first_name: "Owner" };
+  const message = (content: Record<string, unknown>) =>
+    bot.handleUpdate({ update_id: ++updateId, message: { message_id: ++updateId, date: 0, chat, from, ...content } } as never);
+  const command = (text: string) =>
+    message({ text, entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] });
+  const press = (data: string) =>
+    bot.handleUpdate({
+      update_id: ++updateId,
+      callback_query: { id: "1", from, chat_instance: "1", data, message: { message_id: 1, date: 0, chat, text: "x" } },
+    } as never);
+  const document = (name: string) => message({ document: { file_id: "f", file_unique_id: "u", file_name: name } });
+  const texts = () => sent.filter((s) => s.method === "sendMessage").map((s) => String(s.payload.text));
+  const buttons = () => sent.flatMap((s) => (s.payload.reply_markup?.inline_keyboard ?? []).flat()) as Array<{ text: string; callback_data: string }>;
+
+  return { sdk, bridge, message, command, press, document, texts, buttons };
+}
+
+const fileIn = (prompt: string) => prompt.match(/saved at (\S+)/)![1];
+
+let env: ReturnType<typeof setup>;
+beforeEach(() => { env = setup(); });
+afterEach(() => {
+  env.bridge.abortAll();
+  env.bridge.cleanupTempFiles();
+});
+
+describe("worker - files sent while Claude is busy", () => {
+  it("are still there when their turn comes, and removed afterwards", async () => {
+    await env.message({ text: "long task" });
+    const first = await env.sdk.started(1);
+    await env.document("notes.txt");
+    await until(() => env.texts().some((t) => t.startsWith("Queued")), "the document to be queued");
+
+    first.finish();
+    const second = await env.sdk.started(2);
+    const file = fileIn(second.prompt);
+    assert.equal(fs.readFileSync(file, "utf-8"), "file contents");
+
+    second.finish();
+    await until(() => !fs.existsSync(file), "the file to be removed after its turn");
+  });
+
+  it("are kept for Retry when the request fails", async () => {
+    await env.document("notes.txt");
+    const first = await env.sdk.started(1);
+    const file = fileIn(first.prompt);
+    first.fail("overloaded");
+    await until(() => env.buttons().some((b) => b.text === "Retry"), "the Retry button");
+    await until(() => !env.bridge.isProcessing(OWNER), "the failed request to end");
+    assert.equal(fs.existsSync(file), true);
+
+    await env.press(env.buttons().find((b) => b.text === "Retry")!.callback_data);
+    const retry = await env.sdk.started(2);
+    assert.equal(fileIn(retry.prompt), file);
+    retry.finish();
+    await until(() => !fs.existsSync(file), "the file to be removed after the retry");
+  });
+
+  it("survive a cancelled request that finishes late", async () => {
+    const slow = setup({ abortDelayMs: 50 });
+    await slow.document("old.txt");
+    const first = await slow.sdk.started(1);
+    await slow.command("/cancel");
+    await slow.document("new.txt");
+    const second = await slow.sdk.started(2);
+
+    await new Promise((resolve) => setTimeout(resolve, 100)); // the first one ends now
+    assert.equal(fs.existsSync(fileIn(first.prompt)), false);
+    assert.equal(fs.existsSync(fileIn(second.prompt)), true);
+    slow.bridge.abortAll();
+  });
+
+  it("are removed when the queue is cleared", async () => {
+    await env.message({ text: "long task" });
+    await env.sdk.started(1);
+    await env.document("notes.txt");
+    await until(() => env.texts().some((t) => t.startsWith("Queued")), "the document to be queued");
+    await env.command("/cancel");
+    await until(() => !env.bridge.isProcessing(OWNER), "the task to stop");
+    const left = fs.existsSync(env.bridge.getTempDir()) ? fs.readdirSync(env.bridge.getTempDir()) : [];
+    assert.deepEqual(left, []);
+  });
+});
+
+describe("worker - /cancel", () => {
+  it("stops a running scheduled task", async () => {
+    const run = env.bridge.sendMessage(OWNER, "nightly", {
+      onStreamChunk() {}, onStatusUpdate() {}, onResult() {}, onError() {},
+      onToolApproval: async () => "allow", onAskUser: async () => ({}), onPlanApproval: async () => true,
+    }, { isolated: true });
+    await env.sdk.started(1);
+    await env.command("/cancel");
+    await run;
+    assert.ok(env.texts().some((t) => /scheduled task/i.test(t)));
+  });
+});
+
+describe("worker - approval buttons", () => {
+  async function labelsFor(tool: string, input: Record<string, unknown>) {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    const answer = call.options.canUseTool(tool, input, { signal: new AbortController().signal });
+    await until(() => env.buttons().some((b) => b.text === "Deny"), "the approval buttons");
+    await env.press(env.buttons().find((b) => b.text === "Deny")!.callback_data);
+    await answer;
+    return env.buttons().map((b) => b.text);
+  }
+
+  it("say that Always Allow covers just this Bash command", async () => {
+    assert.ok((await labelsFor("Bash", { command: "npm test" })).includes("Always Allow This Command"));
+  });
+
+  it("say which tool Always Allow covers otherwise", async () => {
+    assert.ok((await labelsFor("Edit", { file_path: "a.ts" })).includes("Always Allow Edit"));
+  });
+});

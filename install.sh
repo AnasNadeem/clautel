@@ -4,7 +4,7 @@ set -e
 # Clautel — installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/AnasNadeem/clautel/main/install.sh | sh
 
-REQUIRED_NODE_MAJOR=18
+REQUIRED_NODE_MAJOR=20
 
 echo "Installing clautel..."
 echo "License: MIT | Source: https://github.com/AnasNadeem/clautel"

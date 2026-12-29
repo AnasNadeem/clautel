@@ -154,7 +154,7 @@ This project is source-available. You can audit every line of code that runs on 
 
 ## Requirements
 
-- Node.js >= 18
+- Node.js >= 20
 - [Claude Code](https://github.com/anthropics/claude-code) installed and authenticated on the machine running the daemon
 
 ## License
@@ -170,7 +170,7 @@ git clone https://github.com/AnasNadeem/clautel.git
 cd clautel
 npm install
 npm run build
-npm test          # all 55 tests should pass
+npm test          # all tests should pass
 ```
 
 To run locally during development:

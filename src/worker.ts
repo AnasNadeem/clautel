@@ -77,9 +77,12 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     prompt: string;
     replyFn: (text: string) => Promise<{ message_id: number }>;
     senderTag?: string;
+    files: string[]; // temp files the prompt refers to
   }
 
   const messageQueues = new Map<number, QueuedMessage[]>();
+  const retryFiles = new Map<number, string[]>(); // kept so Retry can use them
+  bridge.cleanupTempFiles(); // leftovers from a previous run
   const MAX_QUEUE_SIZE = 20;
 
   function enqueueMessage(chatId: number, item: QueuedMessage): number {
@@ -104,8 +107,17 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     const queue = messageQueues.get(chatId);
     if (!queue) return 0;
     const count = queue.length;
+    for (const item of queue) bridge.discardTempFiles(item.files);
     messageQueues.delete(chatId);
     return count;
+  }
+
+  /** Remember the files a Retry would need, and delete the ones it no longer does. */
+  function setRetryFiles(chatId: number, files: string[]): void {
+    const outdated = (retryFiles.get(chatId) ?? []).filter((file) => !files.includes(file));
+    bridge.discardTempFiles(outdated);
+    if (files.length > 0) retryFiles.set(chatId, files);
+    else retryFiles.delete(chatId);
   }
 
   function saveNgrokToken(token: string): void {
@@ -222,6 +234,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       bridge.cancelQuery(chatId);
     }
     const queueCleared = clearQueue(chatId);
+    setRetryFiles(chatId, []);
     bridge.clearSession(chatId);
     const extra = queueCleared > 0 ? ` ${queueCleared} queued message(s) discarded.` : "";
     await ctx.reply(`Session cleared.${extra} Send a message to start fresh.`);
@@ -261,10 +274,12 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
   bot.command("cancel", async (ctx) => {
     const chatId = ctx.chat.id;
     const wasProcessing = bridge.cancelQuery(chatId);
+    const scheduledCancelled = bridge.cancelScheduledRuns(chatId);
     const queueCleared = clearQueue(chatId);
-    if (wasProcessing || queueCleared > 0) {
+    if (wasProcessing || scheduledCancelled > 0 || queueCleared > 0) {
       const parts: string[] = [];
       if (wasProcessing) parts.push("Operation cancelled");
+      if (scheduledCancelled > 0) parts.push(`${scheduledCancelled} running scheduled task(s) stopped`);
       if (queueCleared > 0) parts.push(`${queueCleared} queued message(s) discarded`);
       await ctx.reply(parts.join(". ") + ".");
     } else {
@@ -538,12 +553,13 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     }
   });
 
-  function handlePrompt(chatId: number, prompt: string, replyFn: (text: string) => Promise<{ message_id: number }>, senderTag?: string) {
+  function handlePrompt(chatId: number, prompt: string, replyFn: (text: string) => Promise<{ message_id: number }>, senderTag?: string, files: string[] = []) {
     (async () => {
       // License check — gate every query
       const licenseCheck = checkLicenseForQuery();
       if (!licenseCheck.allowed) {
         const reason = licenseCheck.reason || `License required.\n\nGet a license: ${getPaymentUrl(detectClaudePlan().tier)}`;
+        bridge.discardTempFiles(files);
         await bot.api.sendMessage(chatId, reason);
         return;
       }
@@ -554,10 +570,11 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       if (bridge.isProcessing(chatId)) {
         const queue = messageQueues.get(chatId);
         if (queue && queue.length >= MAX_QUEUE_SIZE) {
+          bridge.discardTempFiles(files);
           await bot.api.sendMessage(chatId, "Queue full — please wait for current tasks to finish.");
           return;
         }
-        const position = enqueueMessage(chatId, { prompt, replyFn, senderTag });
+        const position = enqueueMessage(chatId, { prompt, replyFn, senderTag, files });
         await bot.api.sendMessage(chatId, `Queued (position #${position}). Will process when current task finishes.`);
         return;
       }
@@ -566,6 +583,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       const effectivePrompt = senderTag ? `[from ${senderTag}]: ${prompt}` : prompt;
 
       bridge.setLastPrompt(chatId, prompt);
+      setRetryFiles(chatId, files);
 
       await bot.api.sendChatAction(chatId, "typing");
 
@@ -822,7 +840,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           pendingApprovals.set(requestId, { resolve, timer, description });
           const keyboard = new InlineKeyboard()
             .text("Approve", `approve:${requestId}`)
-            .text("Always Allow", `alwaysallow:${requestId}`)
+            .text(
+              toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
+              `alwaysallow:${requestId}`
+            )
             .row()
             .text("Deny", `deny:${requestId}`);
 
@@ -844,6 +865,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       };
 
       let responseHandled = false;
+      let failed = false;
 
       const onResult = async (result: {
         text: string;
@@ -902,6 +924,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
       const onError = async (error: Error) => {
         responseHandled = true;
+        failed = true;
         clearInterval(typingInterval);
         if (editTimer) clearTimeout(editTimer);
         logError(error.message, tag);
@@ -947,7 +970,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         onSessionReset: () => {
           bot.api.sendMessage(chatId, "Previous session not found. Starting a fresh session.").catch(() => {});
         },
-      }, bridge.isYolo(chatId) ? "bypassPermissions" : "default");
+      }, { permissionMode: bridge.isYolo(chatId) ? "bypassPermissions" : "default" });
+
+      // Done with the files, unless a newer message has already replaced them
+      if (!failed && retryFiles.get(chatId) === files) setRetryFiles(chatId, []);
 
       // Runs if cancelled (onResult/onError were never called)
       if (!responseHandled) {
@@ -969,7 +995,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       // Drain queue — process next message if any
       const nextItem = dequeueMessage(chatId);
       if (nextItem) {
-        handlePrompt(chatId, nextItem.prompt, nextItem.replyFn, nextItem.senderTag);
+        handlePrompt(chatId, nextItem.prompt, nextItem.replyFn, nextItem.senderTag, nextItem.files);
       }
     })().catch((err) => {
       console.error(`[${tag}] handlePrompt error:`, err);
@@ -1076,11 +1102,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       return;
     }
 
-    const tmpDir = bridge.getTempDir();
-    fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     const rawName = doc.file_name || `file-${Date.now()}`;
     const fileName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, "_");
-    const tmpFile = path.join(tmpDir, fileName);
 
     let arrayBuf: Buffer;
     try {
@@ -1089,14 +1112,14 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       await ctx.reply((err as Error).message);
       return;
     }
-    fs.writeFileSync(tmpFile, arrayBuf, { mode: 0o600 });
+    const tmpFile = bridge.saveTempFile(fileName, arrayBuf);
 
     const caption = ctx.message.caption || `Analyze this file: ${fileName}`;
     logUser(`[document: ${fileName}] ${caption}`, tag);
     const replyCtx = extractReplyContext(ctx);
     const prompt = replyCtx + `I've sent you a file saved at ${tmpFile}\n\nPlease read that file, then respond to this: ${caption}`;
 
-    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx));
+    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx), [tmpFile]);
   });
 
   bot.on("message:photo", async (ctx) => {
@@ -1115,10 +1138,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       return;
     }
 
-    const tmpDir = bridge.getTempDir();
-    fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     const ext = path.extname(file.file_path || ".jpg") || ".jpg";
-    const tmpFile = path.join(tmpDir, `tg-${Date.now()}${ext}`);
 
     let arrayBuf: Buffer;
     try {
@@ -1127,14 +1147,14 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       await ctx.reply((err as Error).message);
       return;
     }
-    fs.writeFileSync(tmpFile, arrayBuf, { mode: 0o600 });
+    const tmpFile = bridge.saveTempFile(`photo${ext}`, arrayBuf);
 
     const caption = ctx.message.caption || "Describe this image.";
     logUser(`[photo] ${caption}`, tag);
     const replyCtx = extractReplyContext(ctx);
     const prompt = replyCtx + `I've sent you an image saved at ${tmpFile}\n\nPlease read/view that image file, then respond to this: ${caption}`;
 
-    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx));
+    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx), [tmpFile]);
   });
 
   // Callback query handler for Approve/Deny, model selection, retry, browser
@@ -1313,8 +1333,12 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       }
       await ctx.editMessageText(`Retrying...`).catch(() => {});
       await ctx.answerCallbackQuery("Retrying").catch(() => {});
-      handlePrompt(chatId, lastPrompt, (text) =>
-        bot.api.sendMessage(chatId, text)
+      handlePrompt(
+        chatId,
+        lastPrompt,
+        (text) => bot.api.sendMessage(chatId, text),
+        undefined,
+        retryFiles.get(chatId)
       );
       return;
     }
