@@ -55,7 +55,8 @@ export interface SendCallbacks {
   onStreamReset?: () => void;
   onStatusUpdate: (status: string) => void;
   onToolApproval: (toolName: string, input: Record<string, unknown>) => Promise<Approval>;
-  onAskUser: (questions: AskUserQuestion[]) => Promise<Record<string, string>>;
+  /** Null when the user did not answer. */
+  onAskUser: (questions: AskUserQuestion[]) => Promise<Record<string, string> | null>;
   onPlanApproval: (plan?: string) => Promise<boolean>;
   onResult: (result: {
     text: string;
@@ -71,7 +72,7 @@ export interface SendCallbacks {
 export interface BackgroundCallbacks {
   onResult: (chatId: number, text: string) => void;
   onToolApproval: (chatId: number, toolName: string, input: Record<string, unknown>) => Promise<Approval>;
-  onAskUser: (chatId: number, questions: AskUserQuestion[]) => Promise<Record<string, string>>;
+  onAskUser: (chatId: number, questions: AskUserQuestion[]) => Promise<Record<string, string> | null>;
   onPlanApproval: (chatId: number, plan?: string) => Promise<boolean>;
 }
 
@@ -408,6 +409,15 @@ export class ClaudeBridge {
     // Secondary anti-bypass license check
     if (!checkLicenseForQuery().allowed) throw new Error("License required");
 
+    if (!fs.existsSync(this.workingDir)) {
+      callbacks.onError(
+        new Error(
+          `The project folder ${this.workingDir} no longer exists. Move it back, or choose another folder in your manager bot: /remove this bot, then /add it again.`
+        )
+      );
+      return;
+    }
+
     const turn: ActiveTurn = {
       callbacks,
       reporter: new TurnReporter(callbacks, this.tag),
@@ -605,7 +615,7 @@ export class ClaudeBridge {
       logTool(toolName, "", this.tag);
       status("Asking user...");
       const questions = (input.questions || []) as AskUserQuestion[];
-      const answers = await unlessAborted<Record<string, string> | null>(
+      const answers = await unlessAborted(
         ask ? ask.onAskUser(questions) : this.background?.onAskUser(chatId, questions) ?? Promise.resolve(null),
         signal,
         null

@@ -272,3 +272,25 @@ describe("license - getLicenseInfo", () => {
     assert.ok(info.includes(getPaymentUrl()));
   });
 });
+
+describe("waitForLicense", () => {
+  it("waits for a license instead of giving up, and says why once", async () => {
+    const { waitForLicense, saveLicense, defaultLicenseState, invalidateCache } = await import("../src/license.js");
+    saveLicense(defaultLicenseState());
+    invalidateCache();
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => { throw new Error("offline"); }) as typeof fetch;
+    const reasons: string[] = [];
+    let done = false;
+    const waiting = waitForLicense((reason) => reasons.push(reason), 10).then(() => (done = true));
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(done, false);
+      assert.equal(reasons.length, 1);
+      saveLicense({ ...defaultLicenseState(), status: "active", licenseKey: "k", instanceId: "i", lastValidatedAt: new Date().toISOString(), lastValidationResult: true });
+      await waiting;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});

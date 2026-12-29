@@ -655,3 +655,14 @@ describe("ClaudeBridge - temp files", () => {
   });
 });
 
+
+describe("ClaudeBridge - project folder", () => {
+  it("says so when the folder was moved or deleted", async () => {
+    const { sdk, bridge } = setup("/tmp/clautel-no-such-folder");
+    let error = "";
+    await bridge.sendMessage(CHAT, "hi", callbacks({ onError: (e: Error) => (error = e.message) }));
+    assert.match(error, /\/tmp\/clautel-no-such-folder/);
+    assert.match(error, /\/remove/);
+    assert.equal(sdk.sessions.length, 0);
+  });
+});

@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach, after } from "node:test";
+import { describe, it, beforeEach, afterEach, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { isolateHome, activateTestLicense, fakeQuery, until } from "./helpers.js";
@@ -208,5 +208,39 @@ describe("worker - /new", () => {
     await env.command("/new");
     await until(() => env.texts().some((t) => /1 background task/.test(t)), "the notice");
     assert.equal(call.session.closed, true);
+  });
+});
+
+describe("worker - asking the user", () => {
+  const signal = new AbortController().signal;
+
+  it("shows a long command in full, with the buttons on the last part", async () => {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    const command = Array.from({ length: 900 }, (_, i) => `echo line-${i} && true`).join("\n");
+    const decision = call.options.canUseTool("Bash", { command }, { signal });
+    await until(() => env.buttons().some((b) => b.text === "Approve"), "the approval buttons");
+    const shown = env.texts().join("\n");
+    assert.ok(env.texts().every((t) => t.length <= 4096));
+    for (const i of [0, 450, 899]) assert.ok(shown.includes(`echo line-${i} &amp;&amp; true`), `line ${i} is shown`);
+    await env.press(env.buttons().find((b) => b.text === "Approve")!.callback_data);
+    assert.equal((await decision).behavior, "allow");
+    call.finish();
+  });
+
+  it("doesn't pick an answer when the user doesn't reply in time", async () => {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const question = { question: "Delete it?", header: "Confirm", options: [{ label: "Yes", description: "" }, { label: "No", description: "" }], multiSelect: false };
+      const decision = call.options.canUseTool("AskUserQuestion", { questions: [question] }, { signal });
+      for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+      mock.timers.tick(3 * 60 * 60 * 1000);
+      assert.equal((await decision).behavior, "deny");
+    } finally {
+      mock.timers.reset();
+    }
+    call.finish();
   });
 });

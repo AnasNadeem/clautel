@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Bot, InlineKeyboard, Context } from "grammy";
+import { InlineKeyboard, type Bot, type Context } from "grammy";
+import { createBot } from "./telegram.js";
 import { config, DATA_DIR } from "./config.js";
 import { ClaudeBridge } from "./claude.js";
 import type { BotConfig } from "./store.js";
@@ -48,7 +49,7 @@ const FEEDBACK_FORM_URL = "https://forms.gle/5r3j1uqK4YP7KWSA9";
 const NGROK_SETUP_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes to paste ngrok token
 
 export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelManager: TunnelManager, scheduleManager: ScheduleManager): Bot {
-  const bot = new Bot(botConfig.token);
+  const bot = createBot(botConfig.token);
   const tag = botConfig.username;
 
   const pendingApprovals = new Map<
@@ -604,7 +605,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     });
   }
 
-  async function askQuestions(chatId: number, questions: AskUserQuestion[]): Promise<Record<string, string>> {
+  /** Resolves to null when a question stays unanswered. Claude should not act on a guess. */
+  async function askQuestions(chatId: number, questions: AskUserQuestion[]): Promise<Record<string, string> | null> {
     const answers: Record<string, string> = {};
 
     for (const q of questions) {
@@ -617,10 +619,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       });
       keyboard.text("Other…", `answer:${requestId}:other`);
 
-      answers[q.question] = await new Promise<string>((resolve) => {
+      const answer = await new Promise<string>((resolve) => {
         const timer = setTimeout(() => {
           pendingAnswers.delete(requestId);
-          resolve(q.options[0]?.label || "");
+          resolve("");
         }, APPROVAL_TIMEOUT_MS);
 
         pendingAnswers.set(requestId, { resolve, timer, options: q.options, question: q.question });
@@ -635,33 +637,43 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           .catch(() => {
             clearTimeout(timer);
             pendingAnswers.delete(requestId);
-            resolve(q.options[0]?.label || "");
+            resolve("");
           });
       });
+      if (!answer) return null;
+      answers[q.question] = answer;
     }
     return answers;
   }
 
-  function askToolApproval(chatId: number, toolName: string, input: Record<string, unknown>): Promise<Approval> {
-    return new Promise<Approval>((resolve) => {
-      const requestId = String(++approvalCounter);
+  async function askToolApproval(chatId: number, toolName: string, input: Record<string, unknown>): Promise<Approval> {
+    // Long commands take several messages. The buttons go on the last one, which
+    // needs room for the "[APPROVED]" added later.
+    const parts = splitMessage(formatToolCall(toolName, input), 4000);
+    const description = parts.pop()!;
+    const requestId = String(++approvalCounter);
+    const keyboard = new InlineKeyboard()
+      .text("Approve", `approve:${requestId}`)
+      .text(
+        toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
+        `alwaysallow:${requestId}`
+      )
+      .row()
+      .text("Deny", `deny:${requestId}`);
 
+    try {
+      for (const part of parts) await bot.api.sendMessage(chatId, part, { parse_mode: "HTML" });
+    } catch {
+      return "deny"; // never ask about a command that isn't shown in full
+    }
+
+    return new Promise<Approval>((resolve) => {
       const timer = setTimeout(() => {
         pendingApprovals.delete(requestId);
         resolve("deny");
       }, APPROVAL_TIMEOUT_MS);
 
-      const description = formatToolCall(toolName, input);
-
       pendingApprovals.set(requestId, { resolve, timer, description });
-      const keyboard = new InlineKeyboard()
-        .text("Approve", `approve:${requestId}`)
-        .text(
-          toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
-          `alwaysallow:${requestId}`
-        )
-        .row()
-        .text("Deny", `deny:${requestId}`);
 
       bot.api
         .sendMessage(chatId, description, { parse_mode: "HTML", reply_markup: keyboard })
