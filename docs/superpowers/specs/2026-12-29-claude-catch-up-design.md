@@ -90,6 +90,10 @@ Decided while building it:
   again.
 - **Without a valid license** the daemon exited, and the service manager restarted it
   every few seconds. It now stays up and checks again every 5 minutes.
+- **`/preview` without a port** asked Claude to install ngrok and to read its token from
+  Clautel's config file, which also holds the bot token. Claude now only starts the
+  server and names the port. Clautel opens the tunnel, and closes it after 30 minutes
+  without activity or on `/new`.
 - **Unanswered questions** picked the first option after two hours. Claude is now told
   that nobody answered.
 - **Long commands** were denied because Telegram refused the message. They are now

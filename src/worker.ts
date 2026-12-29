@@ -68,7 +68,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     number,
     { resolve: (answer: string) => void; timer: NodeJS.Timeout; question: string; msgId: number }
   >();
-  const pendingNgrokSetup = new Map<number, { port: number; timer: NodeJS.Timeout }>();
+  const pendingNgrokSetup = new Map<number, { port: number | null; timer: NodeJS.Timeout }>();
   const pendingScheduleConfirm = new Map<number, { schedule: Omit<Schedule, "id" | "createdAt" | "lastRunAt">; timer: NodeJS.Timeout }>();
   let approvalCounter = 0;
   let retryCounter = 0;
@@ -240,6 +240,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     bridge.clearSession(chatId);
     let extra = queueCleared > 0 ? ` ${queueCleared} queued message(s) discarded.` : "";
     if (tasks > 0) extra += ` ${tasks} background task(s) stopped.`;
+    if (claudePreviews.delete(chatId) && (await tunnelManager.closeTunnel(chatId))) extra += " Preview closed.";
     await ctx.reply(`Session cleared.${extra} Send a message to start fresh.`);
   });
 
@@ -499,6 +500,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
   async function openTunnelAndNotify(chatId: number, port: number): Promise<void> {
     try {
+      tunnelManager.setAuthToken(config.NGROK_AUTH_TOKEN); // may have been entered in another bot
       const url = await tunnelManager.openTunnel(chatId, port);
       const keyboard = new InlineKeyboard().text("Close Preview", `tunnel:close:${chatId}`);
       await bot.api.sendMessage(
@@ -514,47 +516,50 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
   const PREVIEW_PROMPT =
     "Start the dev server for this project. Install any missing dependencies if needed. " +
     "If you encounter errors, fix them and retry.\n\n" +
-    "Once the server is running, expose it publicly using ngrok. " +
-    "Install ngrok CLI if it's not already installed (e.g. `brew install ngrok` or `npm install -g ngrok`). " +
-    `The ngrok auth token is stored in the NGROK_AUTH_TOKEN environment variable or in the project's config file at ${CONFIG_FILE}.\n\n` +
-    "Run: ngrok http <PORT> (where PORT is the dev server port).\n" +
-    // Processes started with "&" escape the session, and would keep a public tunnel open after /new
-    "Start the dev server and ngrok with the Bash tool's run_in_background option, never with & or nohup.\n" +
-    "Share the public ngrok URL in your response so I can open it on my phone.";
+    // A process started with "&" would escape the session, and survive /new
+    "Start it with the Bash tool's run_in_background option, never with & or nohup, " +
+    "and check that it answers requests.\n\n" +
+    "Don't expose it publicly yourself. Clautel opens a public link to it and sends me that. " +
+    "For this, once the server is running, end your reply with this line, with the port it listens on:\n" +
+    "PREVIEW_PORT=3000";
+
+  /** Chats whose tunnel leads to a server that Claude started, and that /new stops. */
+  const claudePreviews = new Set<number>();
+
+  function startPreview(chatId: number): void {
+    logUser("[preview] start dev server", tag);
+    handlePrompt(chatId, PREVIEW_PROMPT, (text) => bot.api.sendMessage(chatId, text));
+  }
 
   bot.command("preview", async (ctx) => {
     const chatId = ctx.chat.id;
     const arg = ctx.match?.trim();
-
-    // Explicit port: bot opens ngrok tunnel directly (fast, no Claude needed)
-    if (arg) {
-      // Check ngrok token for direct tunnel
-      if (!config.NGROK_AUTH_TOKEN) {
-        const timer = setTimeout(() => {
-          pendingNgrokSetup.delete(chatId);
-        }, NGROK_SETUP_TIMEOUT_MS);
-        pendingNgrokSetup.set(chatId, { port: parsePort(arg) || 0, timer });
-        await ctx.reply(
-          "To use live preview, you need an ngrok auth token.\n\n" +
-          "1. Sign up at https://ngrok.com (free)\n" +
-          "2. Copy your token from: https://dashboard.ngrok.com/get-started/your-authtoken\n\n" +
-          "Paste your token here:"
-        );
-        return;
-      }
-
-      const port = parsePort(arg);
-      if (!port) {
-        await ctx.reply("Invalid port. Examples:\n/preview 3000\n/preview localhost:3000");
-        return;
-      }
-      await openTunnelAndNotify(chatId, port);
+    const port = arg ? parsePort(arg) : null;
+    if (arg && !port) {
+      await ctx.reply("Invalid port. Examples:\n/preview 3000\n/preview localhost:3000");
       return;
     }
 
-    // No port: Claude starts the dev server and sets up ngrok
-    logUser("[preview] auto-start dev server + ngrok", tag);
-    handlePrompt(chatId, PREVIEW_PROMPT, (text) => ctx.reply(text));
+    if (!config.NGROK_AUTH_TOKEN) {
+      const timer = setTimeout(() => {
+        pendingNgrokSetup.delete(chatId);
+      }, NGROK_SETUP_TIMEOUT_MS);
+      pendingNgrokSetup.set(chatId, { port, timer });
+      await ctx.reply(
+        "To use live preview, you need an ngrok auth token.\n\n" +
+        "1. Sign up at https://ngrok.com (free)\n" +
+        "2. Copy your token from: https://dashboard.ngrok.com/get-started/your-authtoken\n\n" +
+        "Paste your token here:"
+      );
+      return;
+    }
+
+    if (port) {
+      claudePreviews.delete(chatId);
+      await openTunnelAndNotify(chatId, port);
+    } else {
+      startPreview(chatId);
+    }
   });
 
   bot.command("close", async (ctx) => {
@@ -563,7 +568,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     if (closed) {
       await ctx.reply("Preview tunnel closed.");
     } else {
-      await ctx.reply("No active preview. If Claude started ngrok, tell Claude to stop it.");
+      await ctx.reply("No active preview.");
     }
   });
 
@@ -879,7 +884,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         clearInterval(typingInterval);
         if (editTimer) clearTimeout(editTimer);
 
-        const finalText = buffer || result.text || "Done.";
+        let finalText = buffer || result.text || "Done.";
+        const portLine = /^\W*PREVIEW_PORT=(\d+)\W*$/m;
+        const previewPort = prompt === PREVIEW_PROMPT ? parsePort(finalText.match(portLine)?.[1] ?? "") : null;
+        if (previewPort) finalText = finalText.replace(portLine, "").trim() || "The dev server is running.";
 
         logStream(finalText, tag);
 
@@ -898,6 +906,10 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         }
 
         await sendMarkdown(chatId, finalText);
+        if (previewPort) {
+          claudePreviews.add(chatId);
+          await openTunnelAndNotify(chatId, previewPort);
+        }
 
         const seconds = (result.durationMs / 1000).toFixed(1);
         const tokens = result.usage.inputTokens + result.usage.outputTokens;
@@ -1036,26 +1048,18 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       clearTimeout(ngrokSetup.timer);
       pendingNgrokSetup.delete(chatId);
       const token = ctx.message.text.trim();
-      if (!token) {
-        ctx.reply("No token provided. Use /preview <port> to try again.").catch(() => {});
+      if (/^[\w-]{20,}$/.test(token)) {
+        tunnelManager.setAuthToken(token);
+        saveNgrokToken(token);
+        config.NGROK_AUTH_TOKEN = token;
+        (async () => {
+          await bot.api.sendMessage(chatId, "Token saved!");
+          if (ngrokSetup.port) await openTunnelAndNotify(chatId, ngrokSetup.port);
+          else startPreview(chatId);
+        })().catch(() => {});
         return;
       }
-
-      // Save token and proceed
-      tunnelManager.setAuthToken(token);
-      saveNgrokToken(token);
-      config.NGROK_AUTH_TOKEN = token;
-      (async () => {
-        await bot.api.sendMessage(chatId, "Token saved!");
-        if (ngrokSetup.port) {
-          // Explicit port was given before token prompt
-          await openTunnelAndNotify(chatId, ngrokSetup.port);
-        } else {
-          // No port — Claude starts the dev server + ngrok
-          handlePrompt(chatId, PREVIEW_PROMPT, (text) => bot.api.sendMessage(chatId, text));
-        }
-      })().catch(() => {});
-      return;
+      // Not a token: the user moved on, so treat it as a normal message
     }
 
     // Check if waiting for a free-text answer to an AskUserQuestion

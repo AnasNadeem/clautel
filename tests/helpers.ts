@@ -12,6 +12,7 @@ export function isolateHome(prefix: string): { home: string; restore: () => void
   const saved = { HOME: process.env.HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
   process.env.HOME = home;
   delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.NGROK_AUTH_TOKEN;
   process.env.TELEGRAM_BOT_TOKEN = "123456:ABC-DEF";
   process.env.TELEGRAM_OWNER_ID = "999";
   return {
@@ -21,7 +22,7 @@ export function isolateHome(prefix: string): { home: string; restore: () => void
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 }); // Claude may still be writing
     },
   };
 }

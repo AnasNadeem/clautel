@@ -8,6 +8,7 @@ const { ClaudeBridge } = await import("../src/claude.js");
 const { createWorker } = await import("../src/worker.js");
 const { TunnelManager } = await import("../src/tunnel.js");
 const { ScheduleManager } = await import("../src/scheduler.js");
+const { config } = await import("../src/config.js");
 await activateTestLicense();
 
 const OWNER = 999;
@@ -22,10 +23,21 @@ after(() => {
 function setup(options?: Parameters<typeof fakeQuery>[0]) {
   const sdk = fakeQuery(options);
   const bridge = new ClaudeBridge(7, home, "test_bot", sdk.query);
+  const tunnels = new TunnelManager("token");
+  const openPorts = new Set<number>();
+  tunnels.openTunnel = async (_chatId, port) => {
+    openPorts.add(port);
+    return "https://demo.ngrok.example";
+  };
+  tunnels.closeTunnel = async () => {
+    const wasOpen = openPorts.size > 0;
+    openPorts.clear();
+    return wasOpen;
+  };
   const bot = createWorker(
     { id: 7, token: "7:TEST", username: "test_bot", workingDir: home } as never,
     bridge,
-    new TunnelManager(undefined),
+    tunnels,
     new ScheduleManager(async () => {})
   );
   bot.botInfo = { id: 7, is_bot: true, first_name: "t", username: "test_bot" } as never;
@@ -54,7 +66,7 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
   const texts = () => sent.filter((s) => s.method === "sendMessage").map((s) => String(s.payload.text));
   const buttons = () => sent.flatMap((s) => (s.payload.reply_markup?.inline_keyboard ?? []).flat()) as Array<{ text: string; callback_data: string }>;
 
-  return { sdk, bridge, message, command, press, document, texts, buttons };
+  return { sdk, bridge, openPorts, message, command, press, document, texts, buttons };
 }
 
 const fileIn = (prompt: string) => prompt.match(/saved at (\S+)/)![1];
@@ -242,5 +254,50 @@ describe("worker - asking the user", () => {
       mock.timers.reset();
     }
     call.finish();
+  });
+});
+
+describe("worker - /preview", () => {
+  const TOKEN = "2abcDEFghiJKLmnoPQRstuVWXyz_1234567890abcdefghijk";
+
+  afterEach(() => { config.NGROK_AUTH_TOKEN = undefined; });
+
+  it("opens the tunnel itself once Claude has started the server", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview");
+    const call = await env.sdk.started(1);
+    assert.doesNotMatch(call.prompt, /config\.json|NGROK_AUTH_TOKEN/, "Claude has no business in Clautel's config");
+    call.finish("The server is up.\n\nPREVIEW_PORT=4321");
+    await until(() => env.texts().some((t) => t.includes("https://demo.ngrok.example")), "the link");
+    assert.deepEqual([...env.openPorts], [4321]);
+    assert.ok(env.texts().some((t) => t.includes("The server is up.")));
+    assert.ok(!env.texts().some((t) => t.includes("PREVIEW_PORT")));
+
+    await env.command("/new");
+    assert.deepEqual([...env.openPorts], [], "/new stops the server, so the tunnel goes too");
+  });
+
+  it("opens nothing when the server didn't start", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview");
+    (await env.sdk.started(1)).finish("There is no dev server in this project.");
+    await until(() => env.texts().some((t) => t.includes("no dev server")), "the reply");
+    assert.equal(env.openPorts.size, 0);
+  });
+
+  it("asks for a missing ngrok token first", async () => {
+    await env.command("/preview");
+    assert.ok(env.texts().some((t) => t.includes("ngrok auth token")));
+    assert.equal(env.sdk.calls.length, 0);
+    await env.message({ text: TOKEN });
+    (await env.sdk.started(1)).finish("PREVIEW_PORT=4321");
+    await until(() => env.openPorts.has(4321), "the tunnel");
+  });
+
+  it("keeps a tunnel to the user's own server open after /new", async () => {
+    config.NGROK_AUTH_TOKEN = TOKEN;
+    await env.command("/preview 3000");
+    await env.command("/new");
+    assert.deepEqual([...env.openPorts], [3000]);
   });
 });

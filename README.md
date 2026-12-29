@@ -66,11 +66,11 @@ Preview your dev server on your phone with a public URL — powered by [ngrok](h
 
 | Command | Description |
 |---|---|
-| `/preview` | Claude starts the dev server and opens an ngrok tunnel |
+| `/preview` | Claude starts the dev server, and you get a link to it |
 | `/preview <port>` | Open a tunnel to an already-running server |
 | `/close` | Close an active preview tunnel |
 
-When you run `/preview` without a port, Claude will automatically start the dev server, set up ngrok, and share the public URL. You can also pass a port directly (e.g. `/preview 3000`) to tunnel an existing server instantly.
+When you run `/preview` without a port, Claude starts the dev server and Clautel opens the tunnel. You don't need to install ngrok. You can also pass a port directly (e.g. `/preview 3000`) to tunnel an existing server instantly.
 
 You'll be prompted for a free ngrok auth token on first use, or you can set it up during `clautel setup`.
 
