@@ -32,6 +32,9 @@ npx tsx src/cli.ts start
 |---|---|
 | `src/daemon.ts` | Main process — starts manager bot, restores workers, health checks |
 | `src/manager.ts` | Manager bot — `/add`, `/remove`, `/bots` commands |
+| `src/workers.ts` | Runs the worker bots — one connection to Telegram per bot, which reconnects by itself |
+| `src/telegram.ts` | Creates bots — request timeouts, and sending replies again after an outage |
+| `src/service.ts` | The launchd and systemd service files |
 | `src/worker.ts` | Worker bot — handles user messages, photos, documents, tool approvals |
 | `src/claude.ts` | Claude bridge — sessions, models and permissions for each chat |
 | `src/session.ts` | Live session — one long-running Claude process per chat |

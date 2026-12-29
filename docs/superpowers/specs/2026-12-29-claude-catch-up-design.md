@@ -75,6 +75,26 @@ Decided while building it:
 - **Default model.** Until the user picks one, Claude Code decides, which includes the
   model in the user's own Claude Code settings.
 
+### Reliability, found while testing on a real install
+
+- **Bots stopped working after the laptop slept.** The health check restarted a bot
+  whenever one request failed. Without a network, checks overlapped and each started its
+  own copy of every bot. Telegram allows one connection per bot, so the copies threw each
+  other out forever. Now each bot has one connection, which reconnects by itself, and
+  the health check is gone. An outage no longer stops what Claude is doing either.
+- **The service broke when Clautel or Node moved.** The service file holds absolute
+  paths. `clautel start` now rewrites it, `clautel status` names the missing file, and
+  launchd and systemd stop trying when the script is gone.
+- **The log grew without limit** when running as a service. It is now rotated at 5 MB.
+- **Replies were lost** when Telegram couldn't be reached at that moment. They are sent
+  again.
+- **Without a valid license** the daemon exited, and the service manager restarted it
+  every few seconds. It now stays up and checks again every 5 minutes.
+- **Unanswered questions** picked the first option after two hours. Claude is now told
+  that nobody answered.
+- **Long commands** were denied because Telegram refused the message. They are now
+  shown in several messages.
+
 ## Phase 3: 3.1.0, features
 
 - Auto mode as a safer alternative to `/yolo`

@@ -96,13 +96,13 @@ Conversation history is shown when resuming, so you can pick up where you left o
 clautel setup              # configure token, user ID, and license
 clautel start              # start daemon in background
 clautel stop               # stop daemon
-clautel status             # check if running
+clautel status             # check if running, and what to do if not
 clautel logs               # tail logs (Ctrl+C to exit)
 clautel activate <key>     # activate a license key
 clautel deactivate         # free this machine's activation slot
 clautel license            # show current license status
-clautel install-service    # install as macOS launchd service
-clautel uninstall-service  # remove the launchd service
+clautel install-service    # install as a service (macOS launchd / Linux systemd)
+clautel uninstall-service  # remove the service
 ```
 
 ## Updating
