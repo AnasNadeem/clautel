@@ -96,6 +96,7 @@ export function toolStatusDetail(toolName: string, input: Record<string, unknown
 export class TurnReporter {
   private readonly spinner: NodeJS.Timeout;
   private authFailed = false;
+  private compacted = false;
 
   constructor(private readonly callbacks: SendCallbacks, private readonly tag: string) {
     let word = Math.floor(Math.random() * THINKING_WORDS.length);
@@ -125,6 +126,10 @@ export class TurnReporter {
         this.callbacks.onStatusUpdate(formatToolStatus(block.name, toolStatusDetail(block.name, input)));
       }
     }
+    if (message.type === "system" && message.subtype === "status" && message.status === "compacting") {
+      this.status("Compacting the conversation...");
+    }
+    if (message.type === "system" && message.subtype === "compact_boundary") this.compacted = true;
     // A rule or auto mode's safety check said no. Claude is told why.
     if (message.type === "system" && message.subtype === "permission_denied") this.status(`Blocked: ${message.tool_name}`);
     if (message.type !== "stream_event") return;
@@ -147,7 +152,7 @@ export class TurnReporter {
       return null;
     }
 
-    let text = result.result || "";
+    let text = result.result || (this.compacted ? "The conversation is compacted." : ""); // /compact itself says nothing
     if (this.authFailed) {
       text = `Claude Code could not sign in: ${text}\n\nTo fix it, run these commands on the machine Clautel runs on:\n1. claude auth login\n2. clautel stop && clautel start`;
     }

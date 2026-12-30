@@ -50,6 +50,23 @@ describe("claudeToTelegram", () => {
     );
   });
 
+  it("shows tables as lists, which Telegram can display", () => {
+    const table = "Usage:\n\n| Category | Tokens | Share |\n|:---|---:|---|\n| System **prompt** | 3.6k | 0.4% |\n| `Skills` | 10k |  |\n\nDone.";
+    assert.equal(
+      claudeToTelegram(table),
+      "Usage:\n\n• <b>System prompt</b> — Tokens: 3.6k · Share: 0.4%\n• <code>Skills</code> — Tokens: 10k\n\nDone."
+    );
+  });
+
+  it("leaves out the column name in tables with two columns", () => {
+    assert.equal(claudeToTelegram("Name | Value\n--- | ---\na<b | x \\| y"), "• <b>a&lt;b</b> — x | y");
+  });
+
+  it("leaves pipes alone that are no table", () => {
+    for (const text of ["a | b\nc | d", "a | b", "x\n---\ny | z"]) assert.equal(claudeToTelegram(text), text);
+    assert.equal(claudeToTelegram("```\n| a | b |\n|---|---|\n| c | d |\n```"), "<pre>| a | b |\n|---|---|\n| c | d |</pre>");
+  });
+
   it("escapes HTML in regular text", () => {
     assert.equal(claudeToTelegram("<div>test</div>"), "&lt;div&gt;test&lt;/div&gt;");
   });

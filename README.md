@@ -45,6 +45,10 @@ Then DM each worker bot directly to use Claude Code:
 | Send a photo/document | Include as context |
 | `/model` | Switch model, keeping the conversation |
 | `/mode` | Choose when Claude asks for approval |
+| `/effort` | Choose how thoroughly Claude thinks |
+| `/compact` | Summarize the conversation to free up context |
+| `/context` | Show what fills the context |
+| `/usage` | Show how much of your plan you've used |
 | `/yolo` | Skip all approvals, until you send it again or `/new` |
 | `/cost` | Show token usage for the session |
 | `/session` | Get session ID to continue in CLI |
@@ -55,6 +59,8 @@ Then DM each worker bot directly to use Claude Code:
 | `/new` | Start a fresh session and stop anything Claude left running |
 | `/cancel` | Abort current operation |
 | `/feedback` | Send feedback or report an issue |
+
+Your skills and project commands work too: type them as in the terminal, for example `/code-review`. Claude Code's commands that need a terminal, such as `/permissions`, don't.
 
 ### Approvals
 

@@ -57,6 +57,7 @@ export interface FakeSession {
   model: string | undefined;
   /** The permission mode Claude is in. */
   mode: string | undefined;
+  effort: string | null | undefined;
   interrupts: number;
   closed: boolean;
   /** Send any message from Claude. */
@@ -108,6 +109,7 @@ export function fakeQuery({
       id: (options.resume as string) ?? `session-${sessions.length + 1}`,
       model: options.model as string | undefined,
       mode: options.permissionMode as string | undefined,
+      effort: options.effort as string | undefined,
       interrupts: 0,
       closed: false,
       emit: push,
@@ -203,10 +205,14 @@ export function fakeQuery({
         enterMode(mode);
         return { mode };
       },
+      applyFlagSettings: async ({ effortLevel }: { effortLevel?: string | null }) => {
+        if (effortLevel !== undefined) session.effort = effortLevel;
+      },
       supportedModels: async () => [
-        { value: "default", displayName: "Default (recommended)", description: "" },
-        { value: "opus", displayName: "Opus 9", description: "" },
-        { value: "claude-opus-4-6", displayName: "Opus 4.6", description: "" },
+        { value: "default", displayName: "Default (recommended)", description: "", supportedEffortLevels: ["low", "high", "max"] },
+        { value: "opus", displayName: "Opus 9", description: "", supportedEffortLevels: ["low", "high", "max"] },
+        { value: "claude-opus-4-6", displayName: "Opus 4.6", description: "", supportedEffortLevels: ["low", "high"] },
+        { value: "claude-haiku-4-5", displayName: "Haiku 4.5", description: "" },
       ],
     });
   };
