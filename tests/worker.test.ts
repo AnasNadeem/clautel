@@ -12,6 +12,7 @@ const { config } = await import("../src/config.js");
 await activateTestLicense();
 
 const OWNER = 999;
+const GROUP = -200;
 const realFetch = globalThis.fetch;
 
 after(() => {
@@ -46,6 +47,7 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
   bot.api.config.use(async (_prev, method, payload) => {
     sent.push({ method, payload: payload as Record<string, any> });
     if (method === "getFile") return { ok: true, result: { file_id: "f", file_unique_id: "u", file_path: "docs/file.txt" } } as never;
+    if (method === "getChatMember") return { ok: true, result: { status: "member" } } as never;
     return { ok: true, result: { message_id: sent.length } } as never;
   });
   globalThis.fetch = (async () => new Response("file contents")) as typeof fetch;
@@ -57,22 +59,27 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
     bot.handleUpdate({ update_id: ++updateId, message: { message_id: ++updateId, date: 0, chat, from, ...content } } as never);
   const command = (text: string) =>
     message({ text, entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] });
-  const press = (data: string) =>
+  const press = (data: string, by = from, where: Record<string, unknown> = chat) =>
     bot.handleUpdate({
       update_id: ++updateId,
-      callback_query: { id: "1", from, chat_instance: "1", data, message: { message_id: 1, date: 0, chat, text: "x" } },
+      callback_query: { id: "1", from: by, chat_instance: "1", data, message: { message_id: 1, date: 0, chat: where, text: "x" } },
     } as never);
   const document = (name: string) => message({ document: { file_id: "f", file_unique_id: "u", file_name: name } });
+  const edits = () => sent.filter((s) => s.method === "editMessageText").map((s) => String(s.payload.text));
+  const drafts = () => sent.filter((s) => s.method === "sendMessageDraft").map((s) => String(s.payload.text));
   const texts = () => sent.filter((s) => s.method === "sendMessage").map((s) => String(s.payload.text));
   const buttons = () => sent.flatMap((s) => (s.payload.reply_markup?.inline_keyboard ?? []).flat()) as Array<{ text: string; callback_data: string }>;
 
-  return { sdk, bridge, openPorts, message, command, press, document, texts, buttons };
+  return { sdk, bridge, openPorts, message, command, press, document, texts, drafts, edits, buttons, from };
 }
 
 const fileIn = (prompt: string) => prompt.match(/saved at (\S+)/)![1];
 
 let env: ReturnType<typeof setup>;
-beforeEach(() => { env = setup(); });
+beforeEach(() => {
+  fs.rmSync(`${home}/.clautel/state-7.json`, { force: true });
+  env = setup();
+});
 afterEach(() => {
   env.bridge.abortAll();
   env.bridge.cleanupTempFiles();
@@ -150,22 +157,84 @@ describe("worker - /cancel", () => {
 });
 
 describe("worker - approval buttons", () => {
-  async function labelsFor(tool: string, input: Record<string, unknown>) {
+  async function labelsFor(tool: string, input: Record<string, unknown>, options = {}) {
+    await env.bridge.setMode(OWNER, "default");
     await env.message({ text: "go" });
     const call = await env.sdk.started(1);
-    const answer = call.options.canUseTool(tool, input, { signal: new AbortController().signal });
+    const answer = call.options.canUseTool(tool, input, { signal: new AbortController().signal, ...options });
     await until(() => env.buttons().some((b) => b.text === "Deny"), "the approval buttons");
     await env.press(env.buttons().find((b) => b.text === "Deny")!.callback_data);
     await answer;
     return env.buttons().map((b) => b.text);
   }
 
-  it("say that Always Allow covers just this Bash command", async () => {
-    assert.ok((await labelsFor("Bash", { command: "npm test" })).includes("Always Allow This Command"));
+  it("say what Always Allow covers", async () => {
+    const suggestions = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm test *" }], behavior: "allow", destination: "localSettings" }];
+    assert.ok((await labelsFor("Bash", { command: "npm test" }, { suggestions })).includes("Always Allow"));
+    assert.ok(env.texts().some((t) => /Always Allow covers.*Bash\(npm test \*\)/.test(t)));
   });
 
-  it("say which tool Always Allow covers otherwise", async () => {
-    assert.ok((await labelsFor("Edit", { file_path: "a.ts" })).includes("Always Allow Edit"));
+  it("aren't covered by what Claude does meanwhile", async () => {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    const answer = call.options.canUseTool("Bash", { command: "git push" }, { signal: new AbortController().signal });
+    await until(() => env.buttons().some((b) => b.text === "Deny"), "the approval buttons");
+    const shown = env.drafts().length;
+    call.session.emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.ts" } }] } });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual(env.drafts().slice(shown), []);
+
+    await env.press(env.buttons().find((b) => b.text === "Approve")!.callback_data);
+    await answer;
+    await until(() => env.drafts().some((t) => t.includes("Running: git push")), "the approved command in the status");
+  });
+
+  it("leave out Always Allow when it isn't possible", async () => {
+    assert.deepEqual(await labelsFor("Bash", { command: "npm test" }, { suppressAlwaysAllowRule: true }), ["Approve", "Deny"]);
+    assert.ok(!env.texts().some((t) => t.includes("Always Allow")));
+  });
+});
+
+describe("worker - /mode", () => {
+  it("shows the mode and changes it", async () => {
+    await env.command("/mode");
+    assert.ok(env.texts().some((t) => t.includes("Permission mode: Auto")));
+    assert.deepEqual(env.buttons().map((b) => b.text), ["Auto (current)", "Accept edits", "Manual"]);
+    await env.press(env.buttons().find((b) => b.text === "Manual")!.callback_data);
+    assert.equal(await env.bridge.getMode(OWNER), "default");
+    assert.ok(env.edits().some((t) => t.includes("Manual")));
+  });
+
+  it("says so when auto mode isn't available", async () => {
+    const old = setup({ modelsWithoutAuto: ["old"] });
+    old.bridge.setModel(OWNER, "old");
+    await old.message({ text: "hi" });
+    (await old.sdk.started(1)).finish();
+    await until(() => !old.bridge.isProcessing(OWNER), "the reply");
+    await old.press("mode:auto");
+    assert.ok(old.edits().some((t) => /isn't available/.test(t)));
+    old.bridge.abortAll();
+  });
+
+  it("can only be used by the owner in a group", async () => {
+    const group = { id: GROUP, type: "group", title: "Team" };
+    const kim = { id: 5, is_bot: false, first_name: "Kim" };
+    await activateTestLicense("max");
+    try {
+      await env.message({ chat: group, from: kim, text: "/mode", entities: [{ type: "bot_command", offset: 0, length: 5 }] });
+      assert.deepEqual(env.buttons(), []);
+      await env.press("mode:auto", kim, group);
+      assert.equal(await env.bridge.getMode(GROUP), "default");
+      await env.press("mode:auto", env.from, group);
+      assert.equal(await env.bridge.getMode(GROUP), "auto");
+    } finally {
+      await activateTestLicense();
+    }
+  });
+
+  it("refuses a mode that isn't on the buttons", async () => {
+    await env.press("mode:bypassPermissions");
+    assert.equal(await env.bridge.getMode(OWNER), "auto");
   });
 });
 

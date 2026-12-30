@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { SendCallbacks, TokenUsage } from "./claude.js";
-import { logStatus } from "./log.js";
+import { logStatus, logTool } from "./log.js";
 
 const THINKING_ROTATE_MS = 2000;
 
@@ -115,9 +115,18 @@ export class TurnReporter {
   }
 
   handle(message: SDKMessage): void {
-    if (message.type === "assistant" && message.error === "authentication_failed") {
-      this.authFailed = true;
+    if (message.type === "assistant") {
+      if (message.error === "authentication_failed") this.authFailed = true;
+      for (const block of message.message.content) {
+        if (block.type !== "tool_use") continue;
+        const input = block.input as Record<string, unknown>;
+        this.stopSpinner(); // tool status is more informative
+        logTool(block.name, toolDetail(block.name, input), this.tag);
+        this.callbacks.onStatusUpdate(formatToolStatus(block.name, toolStatusDetail(block.name, input)));
+      }
     }
+    // A rule or auto mode's safety check said no. Claude is told why.
+    if (message.type === "system" && message.subtype === "permission_denied") this.status(`Blocked: ${message.tool_name}`);
     if (message.type !== "stream_event") return;
 
     const { event } = message;

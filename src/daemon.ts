@@ -24,6 +24,7 @@ let licenseTimer: NodeJS.Timeout | null = null;
 const WORKER_COMMANDS = [
   { command: "new",        description: "Start a fresh session" },
   { command: "model",      description: "Switch Claude model" },
+  { command: "mode",       description: "Choose when Claude asks for approval" },
   { command: "cost",       description: "Show token usage for this session" },
   { command: "session",    description: "Get session ID to resume in CLI" },
   { command: "resume",     description: "Resume a CLI session in Telegram" },
