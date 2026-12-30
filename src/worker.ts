@@ -3,7 +3,7 @@ import path from "node:path";
 import { InlineKeyboard, type Bot, type Context } from "grammy";
 import { createBot } from "./telegram.js";
 import { config, DATA_DIR } from "./config.js";
-import { ClaudeBridge } from "./claude.js";
+import { ClaudeBridge, EFFORT_LEVELS } from "./claude.js";
 import type { BotConfig } from "./store.js";
 import { TunnelManager, parsePort } from "./tunnel.js";
 import {
@@ -63,7 +63,13 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
   >();
   const pendingAnswers = new Map<
     string,
-    { resolve: (answer: string) => void; timer: NodeJS.Timeout; options: Array<{ label: string }>; question: string }
+    {
+      resolve: (answer: string) => void;
+      timer: NodeJS.Timeout;
+      options: Array<{ label: string }>;
+      question: string;
+      chosen?: Set<number>; // for questions with several answers
+    }
   >();
   const pendingFreeText = new Map<
     number,
@@ -198,12 +204,18 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     "/new — Start a fresh session (clears context)\n" +
     "/model — Switch Claude model\n" +
     "/mode — Choose when Claude asks for approval\n" +
+    "/effort — Choose how thoroughly Claude thinks\n" +
     "/cost — Show token usage for the current session\n" +
     "/session — Get session ID to continue in CLI\n" +
     "/resume — Resume a CLI session in Telegram\n" +
     "/cancel — Abort the current operation\n" +
     "/feedback — Send feedback or report an issue\n" +
     "/help — Show this help message\n\n" +
+    "<b>Claude's own commands:</b>\n" +
+    "/compact — Summarize the conversation to free up context\n" +
+    "/context — Show what fills the context\n" +
+    "/usage — Show how much of your plan you've used\n" +
+    "Your skills and project commands work too, for example /code-review\n\n" +
     "<b>Live Preview:</b>\n" +
     "/preview [port] — Start dev server and open live preview\n" +
     "/close — Close active preview tunnel\n\n" +
@@ -285,6 +297,35 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         "Select a model, or send <code>/model name</code> for another one:",
       { parse_mode: "HTML", reply_markup: keyboard }
     );
+  });
+
+  const effortLabel = (level?: string) => (!level ? "Default" : level === "xhigh" ? "Extra high" : level[0].toUpperCase() + level.slice(1));
+
+  bot.command("effort", async (ctx) => {
+    const chatId = ctx.chat.id;
+    const levels = await bridge.listEfforts(chatId);
+    if (levels.length === 0) {
+      await ctx.reply("This model has no effort levels. Choose another one with /model.");
+      return;
+    }
+    const typed = ctx.match?.trim().toLowerCase();
+    if (typed) {
+      const level = levels.find((l) => l === typed);
+      if (!level && typed !== "auto" && typed !== "default") {
+        await ctx.reply(`Choose one of these: ${levels.join(", ")}, or auto for the default.`);
+        return;
+      }
+      await bridge.setEffort(chatId, level);
+      await ctx.reply(`Effort: <b>${effortLabel(level)}</b>`, { parse_mode: "HTML" });
+      return;
+    }
+
+    const current = bridge.getEffort(chatId);
+    const keyboard = new InlineKeyboard();
+    for (const level of [undefined, ...levels]) {
+      keyboard.text(level === current ? `${effortLabel(level)} (current)` : effortLabel(level), `effort:${level ?? "auto"}`).row();
+    }
+    await ctx.reply("How thoroughly should Claude think? Higher levels take longer and use more of your plan.", { reply_markup: keyboard });
   });
 
   bot.command("mode", async (ctx) => {
@@ -633,6 +674,16 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     });
   }
 
+  function answerKeyboard(requestId: string, options: Array<{ label: string }>, chosen?: Set<number>): InlineKeyboard {
+    const keyboard = new InlineKeyboard();
+    options.forEach((opt, i) => {
+      keyboard.text(chosen ? `${chosen.has(i) ? "☑" : "☐"} ${opt.label}` : opt.label, `answer:${requestId}:${i}`).row();
+    });
+    keyboard.text("Other…", `answer:${requestId}:other`);
+    if (chosen) keyboard.text("Done", `answer:${requestId}:done`);
+    return keyboard;
+  }
+
   /** Resolves to null when a question stays unanswered. Claude should not act on a guess. */
   async function askQuestions(chatId: number, questions: AskUserQuestion[]): Promise<Record<string, string> | null> {
     const answers: Record<string, string> = {};
@@ -640,12 +691,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     for (const q of questions) {
       const requestId = String(++approvalCounter);
 
-      const keyboard = new InlineKeyboard();
-      q.options.forEach((opt, optIdx) => {
-        keyboard.text(opt.label, `answer:${requestId}:${optIdx}`);
-        keyboard.row();
-      });
-      keyboard.text("Other…", `answer:${requestId}:other`);
+      const chosen = q.multiSelect ? new Set<number>() : undefined;
+      const keyboard = answerKeyboard(requestId, q.options, chosen);
 
       const answer = await new Promise<string>((resolve) => {
         const timer = setTimeout(() => {
@@ -653,13 +700,14 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           resolve("");
         }, APPROVAL_TIMEOUT_MS);
 
-        pendingAnswers.set(requestId, { resolve, timer, options: q.options, question: q.question });
+        pendingAnswers.set(requestId, { resolve, timer, options: q.options, question: q.question, chosen });
 
         const desc = q.options.map((o) => `• <b>${escapeHtml(o.label)}</b> — ${escapeHtml(o.description)}`).join("\n");
         bot.api
           .sendMessage(
             chatId,
-            `<b>${escapeHtml(q.header)}</b>\n${escapeHtml(q.question)}\n\n${desc}`,
+            `<b>${escapeHtml(q.header)}</b>\n${escapeHtml(q.question)}\n\n${desc}` +
+              (chosen ? "\n\nChoose one or more, then tap Done." : ""),
             { parse_mode: "HTML", reply_markup: keyboard }
           )
           .catch(() => {
@@ -720,6 +768,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       logStream(text, tag);
       void sendMarkdown(chatId, `**Background update**\n\n${text}`);
     },
+    onNotice: (chatId, text) => void bot.api.sendMessage(chatId, text).catch(() => {}),
     onToolApproval: askToolApproval,
     onAskUser: askQuestions,
     onPlanApproval: askPlanApproval,
@@ -752,7 +801,9 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       }
 
       // Apply sender attribution for group chats
-      const effectivePrompt = senderTag ? `[from ${senderTag}]: ${prompt}` : prompt;
+      // Claude only recognizes a command at the very start of a message
+      const isCommand = /^\/\w/.test(prompt);
+      const effectivePrompt = senderTag && !isCommand ? `[from ${senderTag}]: ${prompt}` : prompt;
 
       bridge.setLastPrompt(chatId, prompt);
       setRetryFiles(chatId, files);
@@ -1103,7 +1154,11 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     }
 
     const replyCtx = extractReplyContext(ctx);
-    const prompt = replyCtx + ctx.message.text;
+    // In groups, Telegram's menu adds the bot's name: /compact@my_bot
+    const [command] = ctx.message.text.split(/\s/, 1);
+    const atMe = `@${ctx.me.username}`;
+    const text = /^\/\w/.test(command) && command.endsWith(atMe) ? ctx.message.text.replace(atMe, "") : ctx.message.text;
+    const prompt = replyCtx + text;
     logUser(ctx.message.text, tag);
     handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx));
   });
@@ -1250,6 +1305,15 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       return;
     }
 
+    // Effort selection
+    if (data.startsWith("effort:")) {
+      const level = EFFORT_LEVELS.find((l) => data === `effort:${l}`);
+      await bridge.setEffort(ctx.chat!.id, level);
+      await ctx.editMessageText(`Effort: <b>${effortLabel(level)}</b>`, { parse_mode: "HTML" }).catch(() => {});
+      await ctx.answerCallbackQuery(`Effort: ${effortLabel(level)}`).catch(() => {});
+      return;
+    }
+
     // Permission mode selection
     if (data.startsWith("mode:")) {
       if (ctx.from.id !== config.TELEGRAM_OWNER_ID) {
@@ -1330,6 +1394,23 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         return;
       }
 
+      const { chosen } = pending;
+      const chosenLabels = [...(chosen ?? [])].sort().map((i) => pending.options[i].label);
+
+      if (chosen && optPart !== "other") {
+        const optIdx = Number(optPart);
+        if (pending.options[optIdx]) {
+          if (!chosen.delete(optIdx)) chosen.add(optIdx);
+          await ctx.editMessageReplyMarkup({ reply_markup: answerKeyboard(requestId, pending.options, chosen) }).catch(() => {});
+          await ctx.answerCallbackQuery().catch(() => {});
+          return;
+        }
+        if (chosen.size === 0) {
+          await ctx.answerCallbackQuery("Choose at least one").catch(() => {});
+          return;
+        }
+      }
+
       if (optPart === "other") {
         // Move to free-text mode: clear options timer, wait for next message
         clearTimeout(pending.timer);
@@ -1346,7 +1427,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           bot.api.editMessageText(chatId, sentMsg.message_id, "Timed out waiting for answer.").catch(() => {});
           pending.resolve("");
         }, APPROVAL_TIMEOUT_MS);
-        pendingFreeText.set(chatId, { resolve: pending.resolve, timer, question: pending.question, msgId: sentMsg.message_id });
+        const resolve = (typed: string) => pending.resolve([...chosenLabels, typed].join(", "));
+        pendingFreeText.set(chatId, { resolve, timer, question: pending.question, msgId: sentMsg.message_id });
         return;
       }
 
@@ -1354,7 +1436,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       clearTimeout(pending.timer);
       pendingAnswers.delete(requestId);
 
-      const selectedLabel = pending.options[optIdx]?.label || "";
+      const selectedLabel = chosen ? chosenLabels.join(", ") : pending.options[optIdx]?.label || "";
       pending.resolve(selectedLabel);
 
       await ctx
@@ -1362,7 +1444,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           parse_mode: "HTML",
         })
         .catch(() => {});
-      await ctx.answerCallbackQuery(`Selected: ${selectedLabel}`).catch(() => {});
+      await ctx.answerCallbackQuery(`Selected: ${selectedLabel}`.slice(0, 200)).catch(() => {}); // Telegram's limit
       return;
     }
 

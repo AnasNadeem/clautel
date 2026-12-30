@@ -118,11 +118,18 @@ Done:
   - `/yolo` runs in manual mode, where Clautel approves every request, because auto mode
     could still block one.
 
+- **Claude's own commands.** `/compact`, `/context` and `/usage` already worked when
+  typed, but nothing said so. They are now in the menu and in `/help`. In groups the
+  sender's tag and the bot's name kept Claude from recognizing them.
+- **Effort.** `/effort` is remembered per chat. Claude Code's own command lasts only as
+  long as its process, which ends after 30 idle minutes.
+- **Questions with several answers.** Options can be ticked, and a typed answer is added
+  to the ticked ones.
+- **Plan limits.** The chat gets a message when a limit comes close, once per threshold.
+- **Tables.** Telegram has none, so each row becomes a list item.
+
 Planned:
 
-- Effort control
-- Warnings when a plan limit is close
-- Multi-select questions (today only one option can be chosen)
 - A Stop button, and Telegram's richer message formatting
 - Project commands and skills in the bot menu (PR #30)
 

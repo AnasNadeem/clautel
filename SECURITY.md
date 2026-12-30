@@ -30,7 +30,7 @@ Everything lives in `~/.clautel/` (directory mode `0700`):
 | `.integrity-key` | Random 64-byte HMAC key (generated on first run) | `0600` |
 | `signed-token.json` | Cached Ed25519-signed license token for offline fallback | `0600` |
 | `daemon.pid` | Process ID of running daemon | default |
-| `state-{botId}.json` | Chat session IDs, token counts, model and permission mode | `0600` |
+| `state-{botId}.json` | Chat session IDs, token counts, model, permission mode and effort level | `0600` |
 | `app.log` | Daemon logs (rotated at 5 MB, keeps 3 rotations) | default |
 
 "Always Allow" on an approval saves a rule to `.claude/settings.local.json` in the project, as Claude Code does in the terminal. In group chats it saves nothing.

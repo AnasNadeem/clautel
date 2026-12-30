@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import type { Options, PermissionMode, Query, SDKMessage, SDKResultMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  EffortLevel,
+  Options,
+  PermissionMode,
+  Query,
+  SDKMessage,
+  SDKRateLimitInfo,
+  SDKResultMessage,
+  SDKUserMessage,
+  query,
+} from "@anthropic-ai/claude-agent-sdk";
 
 /** Our side of a live session: a stream of messages that stays open. */
 class Inbox implements AsyncIterable<SDKUserMessage> {
@@ -44,6 +54,7 @@ export interface SessionEvents {
   onSessionId: (sessionId: string) => void;
   /** Claude finished a turn nobody asked for: a cron job or a background task. */
   onBackgroundResult: (result: SDKResultMessage) => void;
+  onRateLimit: (info: SDKRateLimitInfo) => void;
   onEnd: (info: { crashed: boolean; hadBackgroundWork: boolean }) => void;
 }
 
@@ -134,6 +145,11 @@ export class LiveSession {
     return this.currentMode;
   }
 
+  /** Change the effort level, also in the middle of a reply. Undefined is the model's default. */
+  setEffort(effort: EffortLevel | undefined): Promise<void> {
+    return this.query.applyFlagSettings({ effortLevel: effort ?? null });
+  }
+
   /** Send a message. Resolves with Claude's result, or null if it was cancelled. */
   send(prompt: string, handlers: TurnHandlers): Promise<SDKResultMessage | null> {
     if (handlers.signal.aborted) return Promise.resolve(null);
@@ -215,6 +231,7 @@ export class LiveSession {
     if (message.type === "system" && "permissionMode" in message && message.permissionMode) {
       this.currentMode = message.permissionMode;
     }
+    if (message.type === "rate_limit_event") this.events.onRateLimit(message.rate_limit_info);
     if (message.type === "system" && message.subtype === "init") {
       this.recentIds.clear();
       for (const turn of this.pending) this.recentIds.add(turn.id);

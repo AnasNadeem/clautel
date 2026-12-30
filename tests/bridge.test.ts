@@ -371,6 +371,107 @@ describe("ClaudeBridge - permission mode", () => {
   });
 });
 
+describe("ClaudeBridge - effort", () => {
+  async function say(env: ReturnType<typeof setup>, text = "hi") {
+    const n = env.sdk.calls.length + 1;
+    const done = env.bridge.sendMessage(CHAT, text, callbacks());
+    (await env.sdk.started(n)).finish();
+    await done;
+  }
+
+  it("is up to Claude Code until one is chosen", async () => {
+    const env = setup();
+    await say(env);
+    assert.equal("effort" in env.sdk.sessions[0].options, false);
+    assert.equal(env.bridge.getEffort(CHAT), undefined);
+  });
+
+  it("changes right away, and is remembered for later sessions", async () => {
+    const env = setup();
+    await say(env);
+    await env.bridge.setEffort(CHAT, "max");
+    assert.equal(env.sdk.sessions[0].effort, "max");
+    env.bridge.clearSession(CHAT);
+
+    const restarted = setup();
+    await say(restarted);
+    assert.equal(restarted.sdk.sessions[0].options.effort, "max");
+    await restarted.bridge.setEffort(CHAT, undefined);
+    assert.equal(restarted.sdk.sessions[0].effort, null);
+    assert.equal(setup().bridge.getEffort(CHAT), undefined);
+  });
+
+  it("offers the levels of the chosen model, also of an older one", async () => {
+    const { bridge } = setup();
+    assert.deepEqual(await bridge.listEfforts(CHAT), ["low", "high", "max"]);
+    bridge.setModel(CHAT, "claude-opus-4-6");
+    assert.deepEqual(await bridge.listEfforts(CHAT), ["low", "high"]);
+    bridge.setModel(CHAT, "claude-haiku-4-5");
+    assert.deepEqual(await bridge.listEfforts(CHAT), []);
+    bridge.setModel(CHAT, "something-unknown");
+    assert.deepEqual(await bridge.listEfforts(CHAT), ["low", "medium", "high", "xhigh", "max"]);
+  });
+});
+
+describe("ClaudeBridge - plan limits", () => {
+  // The shape Claude Code sends, as seen with a real account
+  const limit = (info: Record<string, unknown>) => ({
+    type: "rate_limit_event",
+    rate_limit_info: { status: "allowed_warning", resetsAt: 1798622400, rateLimitType: "five_hour", utilization: 0.91, surpassedThreshold: 0.9, ...info },
+  });
+
+  async function notices(...events: Array<Record<string, unknown>>) {
+    const { sdk, bridge } = setup();
+    const seen: string[] = [];
+    bridge.setBackgroundCallbacks({
+      onResult: noop, onNotice: (chatId: number, text: string) => seen.push(`${chatId}: ${text}`),
+      onToolApproval: async () => "deny" as const, onAskUser: async () => null, onPlanApproval: async () => false,
+    });
+    const done = bridge.sendMessage(CHAT, "hi", callbacks());
+    const call = await sdk.started(1);
+    for (const event of events) call.session.emit(event);
+    call.finish();
+    await done;
+    return seen;
+  }
+
+  it("are announced once when they come close", async () => {
+    const seen = await notices(limit({}), limit({ utilization: 0.92 }), limit({ utilization: 0.96, surpassedThreshold: 0.95 }));
+    assert.equal(seen.length, 2);
+    assert.match(seen[0], /^100: .*91% of your session limit.*resets/);
+    assert.match(seen[1], /96%/);
+  });
+
+  it("name the weekly limits", async () => {
+    const seen = await notices(limit({ rateLimitType: "seven_day" }), limit({ rateLimitType: "seven_day_opus" }));
+    assert.match(seen[0], /weekly limit/);
+    assert.match(seen[1], /weekly Opus limit/);
+  });
+
+  it("stay quiet while there is plenty left, or when Claude's reply says it already", async () => {
+    assert.deepEqual(await notices(limit({ status: "allowed", utilization: 0.13, surpassedThreshold: undefined }), limit({ status: "rejected", utilization: 1 })), []);
+  });
+});
+
+describe("ClaudeBridge - compacting", () => {
+  it("is shown, and /compact gets an answer", async () => {
+    const { sdk, bridge } = setup();
+    const statuses: string[] = [];
+    let text = "";
+    const done = bridge.sendMessage(CHAT, "/compact", callbacks({
+      onStatusUpdate: (s: string) => statuses.push(s),
+      onResult: (r: { text: string }) => (text = r.text),
+    }));
+    const call = await sdk.started(1);
+    call.session.emit({ type: "system", subtype: "status", status: "compacting" });
+    call.session.emit({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", pre_tokens: 1000 } });
+    call.finish("");
+    await done;
+    assert.ok(statuses.some((s) => /Compacting/.test(s)));
+    assert.match(text, /compacted/i);
+  });
+});
+
 describe("ClaudeBridge - showing what Claude does", () => {
   it("includes commands that ran without asking, and blocked ones", async () => {
     const { sdk, bridge } = setup();

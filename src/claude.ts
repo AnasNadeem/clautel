@@ -2,7 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, listSessions, getSessionInfo, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
-import type { CanUseTool, Options, PermissionMode, PermissionResult, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  CanUseTool,
+  EffortLevel,
+  Options,
+  PermissionMode,
+  PermissionResult,
+  SDKRateLimitInfo,
+  SDKResultMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
 import { claudeEnv } from "./env.js";
 import { logTool, logApproval } from "./log.js";
@@ -74,6 +82,8 @@ export interface SendCallbacks {
 /** For turns Claude starts by itself, when a cron job fires or a background task ends. */
 export interface BackgroundCallbacks {
   onResult: (chatId: number, text: string) => void;
+  /** Something the user should know, which is not from Claude itself. */
+  onNotice?: (chatId: number, text: string) => void;
   onToolApproval: (chatId: number, toolName: string, input: Record<string, unknown>, alwaysAllows: string | null) => Promise<Approval>;
   onAskUser: (chatId: number, questions: AskUserQuestion[]) => Promise<Record<string, string> | null>;
   onPlanApproval: (chatId: number, plan?: string) => Promise<boolean>;
@@ -110,6 +120,16 @@ const RENAMED_MODELS: Record<string, string> = {
   "claude-opus-4-6": "opus",
   "claude-sonnet-4-6": "sonnet",
   "claude-haiku-4-5-20251001": "haiku",
+};
+
+export const EFFORT_LEVELS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
+
+// The names Claude Code gives these limits
+const LIMIT_NAMES: Partial<Record<NonNullable<SDKRateLimitInfo["rateLimitType"]>, string>> = {
+  five_hour: "session limit",
+  seven_day: "weekly limit",
+  seven_day_opus: "weekly Opus limit",
+  seven_day_sonnet: "weekly Sonnet limit",
 };
 
 /**
@@ -154,6 +174,7 @@ interface PersistedState {
   sessionTokens: Record<string, TokenUsage>;
   selectedModels: Record<string, string>;
   modes?: Record<string, ModeChoice>;
+  efforts?: Record<string, EffortLevel>;
 }
 
 // Telegram gives groups negative chat IDs
@@ -180,8 +201,11 @@ export class ClaudeBridge {
   private sessionApprovals = new Map<number, Set<string>>(); // see approvalKey()
   private yoloChats = new Set<number>();
   private modes = new Map<number, ModeChoice>(); // chosen with /mode
+  private efforts = new Map<number, EffortLevel>(); // chosen with /effort
+  private limitWarnings = new Set<string>(); // already sent
   private background?: BackgroundCallbacks;
   private models?: ModelChoice[];
+  private modelEfforts = new Map<string, EffortLevel[]>(); // for every model Claude Code knows
 
   constructor(
     botId: number,
@@ -206,6 +230,7 @@ export class ClaudeBridge {
         this.selectedModels.set(Number(k), RENAMED_MODELS[v] ?? v);
       }
       for (const [k, v] of Object.entries(raw.modes || {})) this.modes.set(Number(k), v);
+      for (const [k, v] of Object.entries(raw.efforts || {})) this.efforts.set(Number(k), v);
     } catch {}
   }
 
@@ -217,6 +242,7 @@ export class ClaudeBridge {
         sessionTokens: Object.fromEntries(this.sessionTokens),
         selectedModels: Object.fromEntries(this.selectedModels),
         modes: Object.fromEntries(this.modes),
+        efforts: Object.fromEntries(this.efforts),
       };
       fs.writeFileSync(this.stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
     } catch {}
@@ -302,6 +328,29 @@ export class ClaudeBridge {
     return this.selectedModels.get(chatId) ?? DEFAULT_MODEL;
   }
 
+  /** Undefined when it is left to Claude Code. */
+  getEffort(chatId: number): EffortLevel | undefined {
+    return this.efforts.get(chatId);
+  }
+
+  /** Takes effect right away and is kept for later sessions. */
+  async setEffort(chatId: number, effort: EffortLevel | undefined): Promise<void> {
+    if (effort) this.efforts.set(chatId, effort);
+    else this.efforts.delete(chatId);
+    this.saveState();
+    try {
+      await this.live.get(chatId)?.setEffort(effort);
+    } catch (error) {
+      console.error(`[${this.tag}] Could not change the effort level:`, (error as Error).message);
+    }
+  }
+
+  /** The levels this chat's model has. All of them if we don't know the model. */
+  async listEfforts(chatId: number): Promise<EffortLevel[]> {
+    await this.listModels();
+    return this.modelEfforts.get(this.getModel(chatId)) ?? EFFORT_LEVELS;
+  }
+
   private modelOption(chatId: number): string | undefined {
     const model = this.getModel(chatId);
     return model === DEFAULT_MODEL ? undefined : model;
@@ -325,6 +374,7 @@ export class ClaudeBridge {
           setTimeout(() => reject(new Error("timed out")), MODEL_LIST_TIMEOUT_MS).unref();
         }),
       ]);
+      for (const m of offered) this.modelEfforts.set(m.value, m.supportedEffortLevels ?? []);
       // The SDK also lists older versions, by full ID. Short names are the current models.
       const current = offered.filter((m) => !m.value.startsWith("claude-"));
       const models = (current.length > 1 ? current : offered)
@@ -579,6 +629,7 @@ export class ClaudeBridge {
           const text = result.subtype === "success" ? result.result : `Failed: ${result.errors?.join(", ")}`;
           if (text.trim()) this.background?.onResult(chatId, text);
         },
+        onRateLimit: (info) => this.warnAboutLimit(chatId, info),
         onEnd: ({ crashed, hadBackgroundWork }) => {
           if (this.live.get(chatId) === session) this.live.delete(chatId);
           if (crashed && hadBackgroundWork) {
@@ -593,6 +644,19 @@ export class ClaudeBridge {
     );
     this.live.set(chatId, session);
     return session;
+  }
+
+  /** Say when a plan limit comes close, once per threshold. A limit that is reached is in Claude's reply. */
+  private warnAboutLimit(chatId: number, info: SDKRateLimitInfo): void {
+    const name = info.rateLimitType && LIMIT_NAMES[info.rateLimitType];
+    if (info.status !== "allowed_warning" || !name || !info.utilization) return;
+    const key = [chatId, info.rateLimitType, info.resetsAt, info.surpassedThreshold].join(":");
+    if (this.limitWarnings.has(key)) return;
+    this.limitWarnings.add(key);
+    const resets = info.resetsAt
+      ? ` It resets ${new Date(info.resetsAt * 1000).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })}.`
+      : "";
+    this.background?.onNotice?.(chatId, `You've used ${Math.floor(info.utilization * 100)}% of your ${name}.${resets}`);
   }
 
   /** Run one prompt in a process and session of its own. */
@@ -621,10 +685,12 @@ export class ClaudeBridge {
 
   private queryOptions(chatId: number): Options {
     const model = this.modelOption(chatId);
+    const effort = this.getEffort(chatId);
     return {
       env: this.env,
       cwd: this.workingDir,
       ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       includePartialMessages: true,
       // Never bypassPermissions, not even for /yolo: Claude Code refuses it when
       // running as root. decide() approves everything instead.

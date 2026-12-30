@@ -5,6 +5,37 @@ export function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/; // |---|:---:|
+
+function tableCells(row: string): string[] {
+  const cells = row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/);
+  return cells.map((cell) => cell.trim().replaceAll("\\|", "|"));
+}
+
+/** Telegram has no tables. Turn each row into a list item that also fits on a phone. */
+function tablesToLists(markdown: string): string {
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const rule = lines[i + 1] ?? "";
+    if (!lines[i].includes("|") || !rule.includes("|") || !TABLE_RULE.test(rule)) {
+      out.push(lines[i]);
+      continue;
+    }
+    const headers = tableCells(lines[i]);
+    i++;
+    while (lines[i + 1]?.includes("|")) {
+      const [first, ...rest] = tableCells(lines[++i]);
+      const name = !first || first.includes("`") ? first : `**${first.replaceAll("**", "")}**`;
+      const details = rest
+        .map((cell, n) => (cell && headers[n + 1] && headers.length > 2 ? `${headers[n + 1]}: ${cell}` : cell))
+        .filter(Boolean);
+      out.push(`• ${[name, details.join(" · ")].filter(Boolean).join(" — ")}`);
+    }
+  }
+  return out.join("\n");
+}
+
 export function claudeToTelegram(markdown: string): string {
   let result = "";
 
@@ -29,7 +60,7 @@ export function claudeToTelegram(markdown: string): string {
       // --- Line-level block patterns (headings, blockquotes) ---
       // Extract first with placeholders so inline processing doesn't touch them
       const blockHtml: string[] = [];
-      let text = part
+      let text = tablesToLists(part)
         .replace(/^#{1,6}\s+(.+)$/gm, (_, content) => {
           blockHtml.push(`<b>${escapeHtml(content)}</b>`);
           return `\x00BL${blockHtml.length - 1}\x00`;

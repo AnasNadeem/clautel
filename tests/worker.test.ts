@@ -195,6 +195,49 @@ describe("worker - approval buttons", () => {
   });
 });
 
+describe("worker - Claude's own commands", () => {
+  const group = { id: GROUP, type: "group", title: "Team" };
+  const typed = (text: string) => ({ chat: group, text, entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] });
+
+  it("reach Claude unchanged from a group, also when picked from the menu", async () => {
+    await activateTestLicense("max");
+    try {
+      await env.message(typed("/compact@test_bot keep the plan"));
+      const call = await env.sdk.started(1);
+      assert.equal(call.prompt, "/compact keep the plan");
+      call.finish();
+      await until(() => !env.bridge.isProcessing(GROUP), "the reply");
+      await activateTestLicense("max"); // the first message lowered it to this account's own plan
+      await env.message({ chat: group, text: "hi" });
+      assert.match((await env.sdk.started(2)).prompt, /^\[from Owner\]: hi/);
+    } finally {
+      await activateTestLicense();
+    }
+  });
+
+  it("/effort shows the levels and changes them", async () => {
+    await env.command("/effort");
+    assert.deepEqual(env.buttons().map((b) => b.text), ["Default (current)", "Low", "High", "Max"]);
+    await env.press(env.buttons().find((b) => b.text === "Max")!.callback_data);
+    assert.equal(env.bridge.getEffort(OWNER), "max");
+    await env.command("/effort low");
+    assert.equal(env.bridge.getEffort(OWNER), "low");
+    await env.command("/effort auto");
+    assert.equal(env.bridge.getEffort(OWNER), undefined);
+    await env.command("/effort enormous");
+    assert.equal(env.bridge.getEffort(OWNER), undefined);
+    assert.match(env.texts().at(-1)!, /low, high, max/);
+    assert.equal(env.sdk.calls.length, 0, "none of this is a message to Claude");
+  });
+
+  it("/effort says so when the model has no levels", async () => {
+    env.bridge.setModel(OWNER, "claude-haiku-4-5");
+    await env.command("/effort");
+    assert.deepEqual(env.buttons(), []);
+    assert.match(env.texts().at(-1)!, /no effort levels/);
+  });
+});
+
 describe("worker - /mode", () => {
   it("shows the mode and changes it", async () => {
     await env.command("/mode");
@@ -307,6 +350,41 @@ describe("worker - asking the user", () => {
     await env.press(env.buttons().find((b) => b.text === "Approve")!.callback_data);
     assert.equal((await decision).behavior, "allow");
     call.finish();
+  });
+
+  const toppings = { question: "Which toppings?", header: "Pizza", options: ["Basil", "Olives", "Onion"].map((label) => ({ label, description: "" })), multiSelect: true };
+  async function ask(question: Record<string, unknown>) {
+    await env.message({ text: "go" });
+    const call = await env.sdk.started(1);
+    const decision = call.options.canUseTool("AskUserQuestion", { questions: [question] }, { signal }) as Promise<{ behavior: string; updatedInput?: { answers: Record<string, string> } }>;
+    await until(() => env.buttons().length > 0, "the options");
+    const press = (label: string) => env.press(env.buttons().find((b) => b.text.endsWith(label))!.callback_data);
+    return { decision, press };
+  }
+
+  it("lets the user choose several answers", async () => {
+    const { decision, press } = await ask(toppings);
+    assert.deepEqual(env.buttons().map((b) => b.text), ["☐ Basil", "☐ Olives", "☐ Onion", "Other…", "Done"]);
+    await press("Done"); // nothing chosen yet, so this does nothing
+    for (const label of ["Onion", "Basil", "Olives", "Olives"]) await press(label); // the last one takes it back
+    assert.deepEqual(env.buttons().slice(-5).map((b) => b.text), ["☑ Basil", "☐ Olives", "☑ Onion", "Other…", "Done"]);
+    await press("Done");
+    assert.deepEqual((await decision).updatedInput?.answers, { "Which toppings?": "Basil, Onion" });
+  });
+
+  it("adds a typed answer to the chosen ones", async () => {
+    const { decision, press } = await ask(toppings);
+    await press("Basil");
+    await press("Other…");
+    await env.message({ text: "Pineapple" });
+    assert.deepEqual((await decision).updatedInput?.answers, { "Which toppings?": "Basil, Pineapple" });
+  });
+
+  it("takes the first tap when only one answer is possible", async () => {
+    const { decision, press } = await ask({ ...toppings, multiSelect: false });
+    assert.deepEqual(env.buttons().map((b) => b.text), ["Basil", "Olives", "Onion", "Other…"]);
+    await press("Olives");
+    assert.deepEqual((await decision).updatedInput?.answers, { "Which toppings?": "Olives" });
   });
 
   it("doesn't pick an answer when the user doesn't reply in time", async () => {
