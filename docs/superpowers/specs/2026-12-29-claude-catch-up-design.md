@@ -1,6 +1,6 @@
 # Catching up with Claude: design
 
-Date: 2026-12-29. Status: phase 1 is merged, phase 2 is in review, phase 3 is planned.
+Date: 2026-12-29. Status: phases 1 and 2 are merged, phase 3 has started.
 
 Clautel was last updated in April 2026 and runs on Claude Agent SDK `0.2.52`. The
 current SDK is `0.3.358`. This document covers what that gap broke, what is out of
@@ -101,18 +101,30 @@ Decided while building it:
 
 ## Phase 3: 3.1.0, features
 
-- Auto mode as a safer alternative to `/yolo`
+Done:
+
+- **Permission modes.** Clautel always asked before each command, while the CLI has
+  started in auto mode since 2.1.283. Private chats now start in the mode the CLI would
+  use, and `/mode` changes it. What follows from that:
+  - Auto mode doesn't look at who is asking, so group chats still ask. Only the owner
+    can change this.
+  - A repository's own settings can ask for more approvals, never for fewer.
+  - In auto mode Claude Code settles most calls itself. Whatever still reaches Clautel
+    needs a person, so Clautel approves none of it by itself.
+  - Claude Code leaves auto mode for a model that doesn't have it, and doesn't return.
+    Clautel asks for it again after a model switch.
+  - "Always Allow" applies the rule that Claude Code suggests, and says what it covers.
+    It isn't offered when Claude Code advises against it.
+  - `/yolo` runs in manual mode, where Clautel approves every request, because auto mode
+    could still block one.
+
+Planned:
+
 - Effort control
 - Warnings when a plan limit is close
 - Multi-select questions (today only one option can be chosen)
 - A Stop button, and Telegram's richer message formatting
 - Project commands and skills in the bot menu (PR #30)
-
-## Known issues left for later
-
-- An approval message for a very long Bash command exceeds Telegram's size limit, fails
-  to send, and counts as a denial.
-- A question that times out picks the first option without saying so.
 
 ## Testing
 

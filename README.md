@@ -44,6 +44,8 @@ Then DM each worker bot directly to use Claude Code:
 | Send any message | Talk to Claude Code |
 | Send a photo/document | Include as context |
 | `/model` | Switch model, keeping the conversation |
+| `/mode` | Choose when Claude asks for approval |
+| `/yolo` | Skip all approvals, until you send it again or `/new` |
 | `/cost` | Show token usage for the session |
 | `/session` | Get session ID to continue in CLI |
 | `/resume` | Resume a CLI session in Telegram |
@@ -53,6 +55,24 @@ Then DM each worker bot directly to use Claude Code:
 | `/new` | Start a fresh session and stop anything Claude left running |
 | `/cancel` | Abort current operation |
 | `/feedback` | Send feedback or report an issue |
+
+### Approvals
+
+A private chat starts in the same permission mode as Claude Code in your terminal: the `defaultMode` in your Claude Code settings, or else Auto. Change it with `/mode`, even while Claude is working:
+
+| Mode | What Claude asks for |
+|---|---|
+| Auto | Nothing in most cases. A safety check blocks risky actions |
+| Accept edits | Most commands, but not file edits |
+| Manual | File edits and most commands |
+
+Some models don't have Auto. Claude then uses Manual until you switch to a model that has it.
+
+**Always Allow** saves the same rule as in the terminal, to `.claude/settings.local.json` in your project. The message says what the rule covers, such as `npm test *`.
+
+**Group chats** start in Manual, because anyone in the group can write to Claude. Only you, the bot's owner, can change that. There, Always Allow lasts for the conversation and saves nothing to your project.
+
+Claude Code's `bypassPermissions` mode is never used. If your settings ask for it, the chat starts in Auto.
 
 ### Background Work
 

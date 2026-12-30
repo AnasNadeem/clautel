@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, after } from "node:test";
+import { describe, it, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,9 +26,17 @@ function callbacks(overrides: Record<string, unknown> = {}) {
   };
 }
 
+const bridges: Array<InstanceType<typeof ClaudeBridge>> = [];
+// A test that fails halfway leaves a reply running, which would keep Node from exiting
+afterEach(() => {
+  for (const bridge of bridges.splice(0)) bridge.abortAll();
+});
+
 function setup(workingDir = home, options?: Parameters<typeof fakeQuery>[0]) {
   const sdk = fakeQuery(options);
-  return { sdk, bridge: new ClaudeBridge(1, workingDir, "test", sdk.query) };
+  const bridge = new ClaudeBridge(1, workingDir, "test", sdk.query);
+  bridges.push(bridge);
+  return { sdk, bridge };
 }
 
 beforeEach(() => {
@@ -146,37 +154,235 @@ describe("ClaudeBridge - cancelling", () => {
 });
 
 describe("ClaudeBridge - Always Allow", () => {
-  async function withApprovals(use: (ask: (tool: string, input: Record<string, unknown>) => Promise<string>, asked: string[]) => Promise<void>) {
+  type Ask = (tool: string, input: Record<string, unknown>, options?: Record<string, unknown>) => Promise<{ behavior: string; updatedPermissions?: unknown[] }>;
+
+  /** A chat where the user presses Always Allow on everything. */
+  async function withApprovals(
+    use: (ask: Ask, asked: string[], offered: Array<string | null>) => Promise<void>,
+    { chatId = CHAT, mode = "default" as "default" | "auto" } = {}
+  ) {
     const { sdk, bridge } = setup();
+    await bridge.setMode(chatId, mode);
     const asked: string[] = [];
-    const done = bridge.sendMessage(CHAT, "go", callbacks({
-      onToolApproval: async (tool: string, input: Record<string, unknown>) => {
+    const offered: Array<string | null> = [];
+    const done = bridge.sendMessage(chatId, "go", callbacks({
+      onToolApproval: async (tool: string, input: Record<string, unknown>, alwaysAllows: string | null) => {
         asked.push(String(input.command ?? tool));
+        offered.push(alwaysAllows);
         return "always";
       },
     }));
     const call = await sdk.started(1);
     const signal = new AbortController().signal;
-    await use(async (tool, input) => (await call.options.canUseTool(tool, input, { signal })).behavior, asked);
+    await use((tool, input, options) => call.options.canUseTool(tool, input, { signal, ...options }), asked, offered);
     call.finish();
     await done;
+    bridge.abortAll();
   }
 
-  it("covers only the exact Bash command that was approved", async () => {
-    await withApprovals(async (ask, asked) => {
+  const rule = (ruleContent: string) => ({ type: "addRules", rules: [{ toolName: "Bash", ruleContent }], behavior: "allow", destination: "localSettings" });
+
+  it("covers only the exact Bash command when Claude Code suggests no rule", async () => {
+    await withApprovals(async (ask, asked, offered) => {
       await ask("Bash", { command: "npm test" });
       await ask("Bash", { command: "npm test" });
       await ask("Bash", { command: "npm test && rm -rf build" });
       assert.deepEqual(asked, ["npm test", "npm test && rm -rf build"]);
+      assert.match(offered[0]!, /this exact command/);
     });
   });
 
   it("still covers the whole tool for other tools", async () => {
-    await withApprovals(async (ask, asked) => {
+    await withApprovals(async (ask, asked, offered) => {
       await ask("Edit", { file_path: "a.ts" });
       await ask("Edit", { file_path: "b.ts" });
       assert.deepEqual(asked, ["Edit"]);
+      assert.match(offered[0]!, /Edit/);
     });
+  });
+
+  it("saves the rule the CLI would save, and says which", async () => {
+    await withApprovals(async (ask, _asked, offered) => {
+      const suggestions = [rule("npm test *")];
+      const answer = await ask("Bash", { command: "npm test" }, { suggestions });
+      assert.deepEqual(answer.updatedPermissions, suggestions);
+      assert.match(offered[0]!, /Bash\(npm test \*\).*this project/);
+    });
+  });
+
+  it("switches to accepting edits, as the CLI does", async () => {
+    await withApprovals(async (ask, _asked, offered) => {
+      const suggestions = [{ type: "setMode", mode: "acceptEdits", destination: "session" }];
+      const answer = await ask("Write", { file_path: "a.ts" }, { suggestions });
+      assert.deepEqual(answer.updatedPermissions, suggestions);
+      assert.match(offered[0]!, /file edits/);
+    });
+  });
+
+  it("is not saved to the project in group chats, where anyone can press the button", async () => {
+    await withApprovals(async (ask, _asked, offered) => {
+      const answer = await ask("Bash", { command: "npm test" }, { suggestions: [rule("npm test *")] });
+      assert.deepEqual(answer.updatedPermissions, [{ ...rule("npm test *"), destination: "session" }]);
+      assert.match(offered[0]!, /this conversation/);
+    }, { chatId: -200 });
+  });
+
+  it("never applies a suggestion that it can't describe", async () => {
+    await withApprovals(async (ask, _asked, offered) => {
+      for (const suggestion of [
+        { type: "setMode", mode: "bypassPermissions", destination: "session" },
+        { type: "removeRules", rules: [{ toolName: "Bash" }], behavior: "deny", destination: "userSettings" },
+        { type: "somethingNew" },
+      ]) {
+        const command = `echo ${suggestion.type}`;
+        const answer = await ask("Bash", { command }, { suggestions: [rule("echo *"), suggestion] });
+        assert.equal(answer.updatedPermissions, undefined);
+        assert.match(offered.at(-1)!, /this exact command/);
+      }
+    });
+  });
+
+  it("is not offered when Claude Code says it would cover too much", async () => {
+    await withApprovals(async (ask, asked, offered) => {
+      const options = { suggestions: [rule("npm test *")], suppressAlwaysAllowRule: true };
+      for (let i = 0; i < 2; i++) {
+        const answer = await ask("Bash", { command: "npm test" }, options);
+        assert.deepEqual([answer.behavior, answer.updatedPermissions], ["allow", undefined]);
+      }
+      assert.deepEqual(offered, [null, null]);
+      assert.equal(asked.length, 2, "one approval covers one call");
+    });
+  });
+
+  it("doesn't override the user's own ask rules", async () => {
+    await withApprovals(async (ask, asked, offered) => {
+      const matchedAskRule = { source: "userSettings", toolName: "Bash" };
+      await ask("Bash", { command: "git push" }); // allowed for the session
+      await ask("Bash", { command: "git push" }, { matchedAskRule });
+      await ask("WebFetch", { url: "https://example.com" }, { matchedAskRule });
+      assert.deepEqual(asked, ["git push", "git push", "WebFetch"]);
+      assert.deepEqual(offered.slice(1), [null, null]);
+    });
+  });
+
+  it("is not offered in auto mode, where only calls that need a person reach the user", async () => {
+    await withApprovals(async (ask, asked, offered) => {
+      await ask("Bash", { command: "git push" });
+      await ask("Bash", { command: "git push" });
+      await ask("WebFetch", { url: "https://example.com" });
+      assert.deepEqual(asked, ["git push", "git push", "WebFetch"]);
+      assert.deepEqual(offered, [null, null, null]);
+    }, { mode: "auto" });
+  });
+});
+
+describe("ClaudeBridge - permission mode", () => {
+  const GROUP = -200;
+
+  async function chat({ chatId = CHAT, model = "", ...options }: Parameters<typeof fakeQuery>[0] & { chatId?: number; model?: string } = {}) {
+    const env = setup(home, options);
+    if (model) env.bridge.setModel(chatId, model);
+    const say = async (text: string) => {
+      const n = env.sdk.calls.length + 1;
+      const done = env.bridge.sendMessage(chatId, text, callbacks());
+      (await env.sdk.started(n)).finish();
+      await done;
+    };
+    await say("hi");
+    return { ...env, say, session: env.sdk.sessions[0] };
+  }
+
+  it("is the one the CLI would start in", async () => {
+    const { bridge, session } = await chat();
+    assert.equal(session.options.permissionMode, "auto");
+    assert.equal(session.options.askWhenAutoModeCannotCheck, true);
+    assert.equal(await bridge.getMode(CHAT), "auto");
+    bridge.abortAll();
+  });
+
+  it("asks every time in group chats, where others can write too", async () => {
+    const { bridge, session } = await chat({ chatId: GROUP });
+    assert.equal(session.options.permissionMode, "default");
+    assert.equal(await bridge.getMode(GROUP), "default");
+    bridge.abortAll();
+  });
+
+  it("can be changed while Claude is working, and is remembered", async () => {
+    const { bridge, sdk } = setup();
+    const done = bridge.sendMessage(CHAT, "go", callbacks());
+    const call = await sdk.started(1);
+    assert.equal(await bridge.setMode(CHAT, "acceptEdits"), "acceptEdits");
+    assert.equal(call.session.mode, "acceptEdits");
+    call.finish();
+    await done;
+    bridge.clearSession(CHAT);
+    bridge.abortAll();
+    assert.equal(await setup().bridge.getMode(CHAT), "acceptEdits");
+  });
+
+  it("asks when the model has no auto mode, and returns to auto with one that has", async () => {
+    const { bridge, session, say } = await chat({ modelsWithoutAuto: ["old"] });
+    bridge.setModel(CHAT, "old");
+    await say("with the old model");
+    assert.equal(await bridge.getMode(CHAT), "default");
+    assert.equal(await bridge.setMode(CHAT, "auto"), "default", "says what is really in effect");
+    bridge.setModel(CHAT, "opus");
+    await say("with a new model");
+    assert.equal(session.mode, "auto");
+    assert.equal(await bridge.getMode(CHAT), "auto");
+    bridge.abortAll();
+  });
+
+  it("asks when the session starts with a model that has no auto mode", async () => {
+    const { bridge, session, say } = await chat({ modelsWithoutAuto: ["old"], model: "old" });
+    assert.equal(await bridge.getMode(CHAT), "default");
+    bridge.setModel(CHAT, "opus");
+    await say("with a new model");
+    assert.equal(session.mode, "auto");
+    bridge.abortAll();
+  });
+
+  it("doesn't take Claude out of plan mode when the model changes", async () => {
+    const { bridge, session, say } = await chat();
+    session.mode = "plan";
+    session.emit({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+    bridge.setModel(CHAT, "opus");
+    await say("go on planning");
+    assert.equal(session.mode, "plan");
+    bridge.abortAll();
+  });
+
+  it("makes room for /yolo, and comes back after it", async () => {
+    const { bridge, session } = await chat();
+    await bridge.setYolo(CHAT, true);
+    assert.equal(session.mode, "default", "auto mode could still block something");
+    await bridge.setYolo(CHAT, false);
+    assert.equal(session.mode, "auto");
+    bridge.abortAll();
+  });
+
+  it("choosing one turns /yolo off", async () => {
+    const { bridge, session } = await chat();
+    await bridge.setYolo(CHAT, true);
+    await bridge.setMode(CHAT, "acceptEdits");
+    assert.equal(bridge.isYolo(CHAT), false);
+    assert.equal(session.mode, "acceptEdits");
+    bridge.abortAll();
+  });
+});
+
+describe("ClaudeBridge - showing what Claude does", () => {
+  it("includes commands that ran without asking, and blocked ones", async () => {
+    const { sdk, bridge } = setup();
+    const statuses: string[] = [];
+    const done = bridge.sendMessage(CHAT, "go", callbacks({ onStatusUpdate: (s: string) => statuses.push(s) }));
+    const call = await sdk.started(1);
+    call.session.emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } }] } });
+    call.session.emit({ type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "t2", message: "no" });
+    call.finish();
+    await done;
+    assert.deepEqual(statuses.filter((s) => /npm|Blocked/.test(s)), ["Running: npm test", "Blocked: Bash"]);
+    bridge.abortAll();
   });
 });
 

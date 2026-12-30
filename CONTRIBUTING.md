@@ -37,6 +37,7 @@ npx tsx src/cli.ts start
 | `src/service.ts` | The launchd and systemd service files |
 | `src/worker.ts` | Worker bot — handles user messages, photos, documents, tool approvals |
 | `src/claude.ts` | Claude bridge — sessions, models and permissions for each chat |
+| `src/permissions.ts` | Permission modes — which one the CLI would start in, and what "Always Allow" covers |
 | `src/session.ts` | Live session — one long-running Claude process per chat |
 | `src/turn.ts` | Turns Claude's messages into status updates, streamed text and results |
 | `src/env.ts` | The environment Claude's process runs in |

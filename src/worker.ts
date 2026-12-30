@@ -13,6 +13,7 @@ import {
   escapeHtml,
 } from "./formatter.js";
 import type { AskUserQuestion, Approval } from "./claude.js";
+import { MODE_CHOICES, MODE_LABELS } from "./permissions.js";
 import { logUser, logStream, logResult, logError } from "./log.js";
 import { checkLicenseForQuery, getPaymentUrl, detectClaudePlan, getLicensePlan } from "./license.js";
 import { ScheduleManager, parseScheduleWithClaude, generateScheduleId } from "./scheduler.js";
@@ -196,6 +197,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     "<b>Commands:</b>\n" +
     "/new — Start a fresh session (clears context)\n" +
     "/model — Switch Claude model\n" +
+    "/mode — Choose when Claude asks for approval\n" +
     "/cost — Show token usage for the current session\n" +
     "/session — Get session ID to continue in CLI\n" +
     "/resume — Resume a CLI session in Telegram\n" +
@@ -218,7 +220,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     "<b>Tips:</b>\n" +
     "• Send a photo with a caption to ask about images\n" +
     "• Claude can read, edit, and create files in your project\n" +
-    "• Some tools require your approval via Approve/Deny buttons\n" +
+    "• When Claude needs your approval, you get Approve/Deny buttons\n" +
     "• Use /cancel if a response is taking too long";
 
   bot.command("start", async (ctx) => {
@@ -285,6 +287,27 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     );
   });
 
+  bot.command("mode", async (ctx) => {
+    // Like /yolo, for the owner only: it decides what runs without asking
+    if (ctx.from?.id !== config.TELEGRAM_OWNER_ID) return;
+    const chatId = ctx.chat.id;
+    const yolo = bridge.isYolo(chatId);
+    const current = await bridge.getMode(chatId);
+    const keyboard = new InlineKeyboard();
+    for (const mode of MODE_CHOICES) {
+      const isCurrent = mode === current && !yolo;
+      keyboard.text(isCurrent ? `${MODE_LABELS[mode]} (current)` : MODE_LABELS[mode], `mode:${mode}`).row();
+    }
+    await ctx.reply(
+      `<b>Permission mode: ${yolo ? "YOLO" : MODE_LABELS[current]}</b>\n\n` +
+        "<b>Auto</b>: Claude works without asking. A safety check blocks risky actions.\n" +
+        "<b>Accept edits</b>: Claude edits files without asking, but asks before most commands.\n" +
+        "<b>Manual</b>: Claude asks before editing files and before most commands." +
+        (yolo ? "\n\nChoosing a mode turns YOLO off." : ""),
+      { parse_mode: "HTML", reply_markup: keyboard }
+    );
+  });
+
   bot.command("cancel", async (ctx) => {
     const chatId = ctx.chat.id;
     const wasProcessing = bridge.cancelQuery(chatId);
@@ -306,7 +329,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     if (ctx.from?.id !== config.TELEGRAM_OWNER_ID) return;
     const chatId = ctx.chat.id;
     const enabling = !bridge.isYolo(chatId);
-    bridge.setYolo(chatId, enabling);
+    await bridge.setYolo(chatId, enabling);
     if (enabling) {
       await ctx.reply(
         "\u26a0\ufe0f <b>YOLO mode ON</b>\n\n" +
@@ -317,7 +340,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       );
     } else {
       await ctx.reply(
-        "\u2705 <b>YOLO mode OFF</b>\n\nTools will require approval again.",
+        `\u2705 <b>YOLO mode OFF</b>\n\nClaude is back in <b>${MODE_LABELS[await bridge.getMode(chatId)]}</b> mode. Use /mode to change it.`,
         { parse_mode: "HTML" }
       );
     }
@@ -651,20 +674,21 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     return answers;
   }
 
-  async function askToolApproval(chatId: number, toolName: string, input: Record<string, unknown>): Promise<Approval> {
+  async function askToolApproval(
+    chatId: number,
+    toolName: string,
+    input: Record<string, unknown>,
+    alwaysAllows: string | null
+  ): Promise<Approval> {
     // Long commands take several messages. The buttons go on the last one, which
     // needs room for the "[APPROVED]" added later.
-    const parts = splitMessage(formatToolCall(toolName, input), 4000);
+    const note = alwaysAllows ? `\n\n<i>Always Allow covers ${escapeHtml(alwaysAllows)}.</i>` : "";
+    const parts = splitMessage(formatToolCall(toolName, input) + note, 4000);
     const description = parts.pop()!;
     const requestId = String(++approvalCounter);
-    const keyboard = new InlineKeyboard()
-      .text("Approve", `approve:${requestId}`)
-      .text(
-        toolName === "Bash" ? "Always Allow This Command" : `Always Allow ${toolName}`,
-        `alwaysallow:${requestId}`
-      )
-      .row()
-      .text("Deny", `deny:${requestId}`);
+    const keyboard = new InlineKeyboard().text("Approve", `approve:${requestId}`);
+    if (alwaysAllows) keyboard.text("Always Allow", `alwaysallow:${requestId}`);
+    keyboard.row().text("Deny", `deny:${requestId}`);
 
     try {
       for (const part of parts) await bot.api.sendMessage(chatId, part, { parse_mode: "HTML" });
@@ -824,6 +848,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         }
       };
 
+      let paused = 0; // questions the user is deciding on
       const scheduleEdit = () => {
         const debounce = (draftSupported && draftActive) ? DRAFT_DEBOUNCE_MS : EDIT_DEBOUNCE_MS;
         const now = Date.now();
@@ -836,7 +861,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
       const onStatusUpdate = (status: string) => {
         currentActivity = status;
-        scheduleEdit();
+        if (paused === 0) scheduleEdit(); // a draft would cover the buttons
       };
 
       const onStreamChunk = (chunk: string) => {
@@ -848,11 +873,13 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       // Pause streaming while the user decides: cancel pending edits and clear the
       // draft ghost bubble, so it doesn't cover the buttons
       const whilePaused = async <T>(ask: () => Promise<T>): Promise<T> => {
+        paused++;
         if (editTimer) { clearTimeout(editTimer); editTimer = null; }
         if (draftActive) {
           await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
         }
         const answer = await ask();
+        paused--;
         if (draftActive) draftId++; // fresh draft for what is streamed next
         return answer;
       };
@@ -868,8 +895,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       };
 
       const onAskUser = (questions: AskUserQuestion[]) => whilePaused(() => askQuestions(chatId, questions));
-      const onToolApproval = (toolName: string, input: Record<string, unknown>) =>
-        whilePaused(() => askToolApproval(chatId, toolName, input));
+      const onToolApproval = (toolName: string, input: Record<string, unknown>, alwaysAllows: string | null) =>
+        whilePaused(() => askToolApproval(chatId, toolName, input, alwaysAllows));
 
       let responseHandled = false;
       let failed = false;
@@ -1223,6 +1250,28 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       return;
     }
 
+    // Permission mode selection
+    if (data.startsWith("mode:")) {
+      if (ctx.from.id !== config.TELEGRAM_OWNER_ID) {
+        await ctx.answerCallbackQuery("Only the bot's owner can change this").catch(() => {});
+        return;
+      }
+      const mode = MODE_CHOICES.find((choice) => data === `mode:${choice}`);
+      if (!mode) {
+        await ctx.answerCallbackQuery("Invalid mode").catch(() => {});
+        return;
+      }
+      const actual = await bridge.setMode(ctx.chat!.id, mode);
+      const text =
+        actual === mode
+          ? `Permission mode: <b>${MODE_LABELS[mode]}</b>`
+          : `<b>${MODE_LABELS[mode]}</b> mode isn't available with this model, so Claude is in <b>${MODE_LABELS[actual]}</b> mode. ` +
+            "It switches by itself when you choose a model that has it.";
+      await ctx.editMessageText(text, { parse_mode: "HTML" }).catch(() => {});
+      await ctx.answerCallbackQuery(`${MODE_LABELS[actual]} mode`).catch(() => {});
+      return;
+    }
+
     // Resume session selection
     const resumeMatch = data.match(/^resume:(.+)$/);
     if (resumeMatch) {
@@ -1373,7 +1422,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
     const answerText =
       result === "allow"  ? "Approved" :
-      result === "always" ? "Allowed for this session" :
+      result === "always" ? "Always allowed" :
                             "Denied";
 
     await ctx.answerCallbackQuery(answerText).catch(() => {});

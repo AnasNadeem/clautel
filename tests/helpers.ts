@@ -27,17 +27,23 @@ export function isolateHome(prefix: string): { home: string; restore: () => void
   };
 }
 
-export async function activateTestLicense(): Promise<void> {
+export async function activateTestLicense(plan: "pro" | "max" = "pro"): Promise<void> {
   const { saveLicense, defaultLicenseState, invalidateCache } = await import("../src/license.js");
-  saveLicense({ ...defaultLicenseState(), status: "active" });
+  saveLicense({ ...defaultLicenseState(), status: "active", plan });
   invalidateCache();
 }
 
 type CanUseTool = (
   toolName: string,
   input: Record<string, unknown>,
-  options: { signal: AbortSignal }
-) => Promise<{ behavior: "allow" | "deny" }>;
+  options: {
+    signal: AbortSignal;
+    suggestions?: unknown[];
+    suppressAlwaysAllowRule?: boolean;
+    matchedAskRule?: unknown;
+    autoModeUnchecked?: true;
+  }
+) => Promise<{ behavior: "allow" | "deny"; updatedPermissions?: unknown[] }>;
 
 interface UserMessage {
   uuid?: string;
@@ -49,6 +55,8 @@ export interface FakeSession {
   options: Record<string, unknown> & { canUseTool: CanUseTool };
   id: string;
   model: string | undefined;
+  /** The permission mode Claude is in. */
+  mode: string | undefined;
   interrupts: number;
   closed: boolean;
   /** Send any message from Claude. */
@@ -75,8 +83,14 @@ export interface FakeCall {
 /**
  * Stand-in for the SDK's query(). Records sessions and messages, and answers on
  * demand. `interruptDelayMs` makes an interrupted turn linger, as a real one does.
+ * Auto mode doesn't work with `modelsWithoutAuto`: Claude then goes back to asking.
  */
-export function fakeQuery({ interruptDelayMs = 0, setModelDelayMs = 0, unknownSessions = [] as string[] } = {}) {
+export function fakeQuery({
+  interruptDelayMs = 0,
+  setModelDelayMs = 0,
+  unknownSessions = [] as string[],
+  modelsWithoutAuto = [] as string[],
+} = {}) {
   const sessions: FakeSession[] = [];
   const calls: FakeCall[] = [];
 
@@ -93,17 +107,25 @@ export function fakeQuery({ interruptDelayMs = 0, setModelDelayMs = 0, unknownSe
       options,
       id: (options.resume as string) ?? `session-${sessions.length + 1}`,
       model: options.model as string | undefined,
+      mode: options.permissionMode as string | undefined,
       interrupts: 0,
       closed: false,
       emit: push,
       backgroundTurn: (text) => {
-        push({ type: "system", subtype: "init", session_id: session.id });
+        push({ type: "system", subtype: "init", session_id: session.id, permissionMode: session.mode });
         push(streamed(text));
         push({ type: "result", subtype: "success", result: text, num_turns: 1, duration_ms: 1, usage: {} });
       },
       crash: (message) => push(new Error(message)),
     };
     sessions.push(session);
+
+    const autoWorks = () => !modelsWithoutAuto.includes(session.model ?? "");
+    const enterMode = (mode: string) => {
+      session.mode = mode;
+      push({ type: "system", subtype: "status", status: null, permissionMode: mode });
+    };
+    if (session.mode === "auto" && !autoWorks()) session.mode = "default";
 
     const close = () => {
       session.closed = true;
@@ -119,7 +141,7 @@ export function fakeQuery({ interruptDelayMs = 0, setModelDelayMs = 0, unknownSe
         return;
       }
       running.push(uuid);
-      push({ type: "system", subtype: "init", session_id: session.id });
+      push({ type: "system", subtype: "init", session_id: session.id, permissionMode: session.mode });
       const end = (result: Record<string, unknown>) => {
         const at = running.indexOf(uuid);
         if (at === -1) return; // already interrupted
@@ -174,6 +196,12 @@ export function fakeQuery({ interruptDelayMs = 0, setModelDelayMs = 0, unknownSe
       setModel: async (model?: string) => {
         await new Promise((resolve) => setTimeout(resolve, setModelDelayMs));
         session.model = model;
+        if (session.mode === "auto" && !autoWorks()) enterMode("default");
+      },
+      setPermissionMode: async (mode: string) => {
+        if (mode === "auto" && !autoWorks()) throw new Error("auto mode unavailable for this model");
+        enterMode(mode);
+        return { mode };
       },
       supportedModels: async () => [
         { value: "default", displayName: "Default (recommended)", description: "" },

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Options, Query, SDKMessage, SDKResultMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, PermissionMode, Query, SDKMessage, SDKResultMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
 
 /** Our side of a live session: a stream of messages that stays open. */
 class Inbox implements AsyncIterable<SDKUserMessage> {
@@ -65,6 +65,8 @@ export class LiveSession {
   private interrupted = false;
   private idleTimer?: NodeJS.Timeout;
   private model: string | undefined;
+  private wantedMode: PermissionMode;
+  private currentMode: PermissionMode;
   private lastTurnEnd: number | null = null;
   private readonly recentIds = new Set<string>();
 
@@ -79,6 +81,7 @@ export class LiveSession {
     private readonly timeouts: { idleMs: number; interruptMs: number }
   ) {
     this.model = options.model;
+    this.wantedMode = this.currentMode = options.permissionMode ?? "default";
     this.query = runQuery({ prompt: this.inbox, options });
     void this.read();
   }
@@ -92,6 +95,11 @@ export class LiveSession {
     return this.running ? null : this.lastTurnEnd;
   }
 
+  /** The permission mode Claude is really in, which isn't always the one asked for. */
+  get mode(): PermissionMode {
+    return this.currentMode;
+  }
+
   /** Whether a message in the session file came from the latest turn here. */
   hasSeen(messageId: string): boolean {
     return this.recentIds.has(messageId);
@@ -103,10 +111,27 @@ export class LiveSession {
     try {
       await this.query.setModel(model);
       this.model = model;
+      // Claude leaves auto mode for a model that doesn't have it, and never returns by itself
+      if (this.wantedMode === "auto" && this.currentMode === "default") await this.setMode("auto");
     } catch (error) {
       this.startIdleTimer();
       throw error;
     }
+  }
+
+  /** Change the permission mode, also in the middle of a reply. Returns the mode now in effect. */
+  async setMode(mode: PermissionMode): Promise<PermissionMode> {
+    const enter = async (next: PermissionMode) => {
+      this.currentMode = (await this.query.setPermissionMode(next))?.mode ?? next;
+    };
+    this.wantedMode = mode;
+    try {
+      await enter(mode);
+    } catch (error) {
+      if (mode === "default") throw error;
+      await enter("default"); // refused, like auto mode with some models
+    }
+    return this.currentMode;
   }
 
   /** Send a message. Resolves with Claude's result, or null if it was cancelled. */
@@ -187,6 +212,9 @@ export class LiveSession {
   private handle(message: SDKMessage): void {
     if (this.closed) return;
     this.trackBackgroundWork(message);
+    if (message.type === "system" && "permissionMode" in message && message.permissionMode) {
+      this.currentMode = message.permissionMode;
+    }
     if (message.type === "system" && message.subtype === "init") {
       this.recentIds.clear();
       for (const turn of this.pending) this.recentIds.add(turn.id);

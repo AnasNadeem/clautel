@@ -2,11 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, listSessions, getSessionInfo, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
-import type { Options, PermissionResult, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, Options, PermissionMode, PermissionResult, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
 import { claudeEnv } from "./env.js";
 import { logTool, logApproval } from "./log.js";
 import { checkLicenseForQuery } from "./license.js";
+import { SETTING_SOURCES, describeUpdates, startingMode, type ModeChoice } from "./permissions.js";
 import { LiveSession } from "./session.js";
 import { TurnReporter, formatToolStatus, toolDetail, toolStatusDetail } from "./turn.js";
 
@@ -48,13 +49,15 @@ export interface AskUserQuestion {
 }
 
 export type Approval = "allow" | "always" | "deny";
+type ToolCallInfo = Parameters<CanUseTool>[2];
 
 export interface SendCallbacks {
   onStreamChunk: (text: string) => void;
   /** Drop the text streamed so far: it belonged to a background turn. */
   onStreamReset?: () => void;
   onStatusUpdate: (status: string) => void;
-  onToolApproval: (toolName: string, input: Record<string, unknown>) => Promise<Approval>;
+  /** `alwaysAllows` says what "always" would cover. Null when it can't be offered. */
+  onToolApproval: (toolName: string, input: Record<string, unknown>, alwaysAllows: string | null) => Promise<Approval>;
   /** Null when the user did not answer. */
   onAskUser: (questions: AskUserQuestion[]) => Promise<Record<string, string> | null>;
   onPlanApproval: (plan?: string) => Promise<boolean>;
@@ -71,7 +74,7 @@ export interface SendCallbacks {
 /** For turns Claude starts by itself, when a cron job fires or a background task ends. */
 export interface BackgroundCallbacks {
   onResult: (chatId: number, text: string) => void;
-  onToolApproval: (chatId: number, toolName: string, input: Record<string, unknown>) => Promise<Approval>;
+  onToolApproval: (chatId: number, toolName: string, input: Record<string, unknown>, alwaysAllows: string | null) => Promise<Approval>;
   onAskUser: (chatId: number, questions: AskUserQuestion[]) => Promise<Record<string, string> | null>;
   onPlanApproval: (chatId: number, plan?: string) => Promise<boolean>;
 }
@@ -110,8 +113,9 @@ const RENAMED_MODELS: Record<string, string> = {
 };
 
 /**
- * What "Always Allow" remembers. For Bash that is the exact command: allowing
- * `npm test` must not also allow `rm -rf`. Other tools are allowed by name.
+ * What "Always Allow" remembers when Claude Code suggests no rule. For Bash that is
+ * the exact command: allowing `npm test` must not also allow `rm -rf`. Other tools
+ * are allowed by name.
  */
 function approvalKey(toolName: string, input: Record<string, unknown>): string {
   return toolName === "Bash" ? `Bash:${String(input.command ?? "")}` : toolName;
@@ -149,6 +153,7 @@ interface PersistedState {
   sessions: Record<string, string>;
   sessionTokens: Record<string, TokenUsage>;
   selectedModels: Record<string, string>;
+  modes?: Record<string, ModeChoice>;
 }
 
 // Telegram gives groups negative chat IDs
@@ -174,6 +179,7 @@ export class ClaudeBridge {
   private lastPrompts = new Map<number, string>();
   private sessionApprovals = new Map<number, Set<string>>(); // see approvalKey()
   private yoloChats = new Set<number>();
+  private modes = new Map<number, ModeChoice>(); // chosen with /mode
   private background?: BackgroundCallbacks;
   private models?: ModelChoice[];
 
@@ -199,6 +205,7 @@ export class ClaudeBridge {
       for (const [k, v] of Object.entries(raw.selectedModels || {})) {
         this.selectedModels.set(Number(k), RENAMED_MODELS[v] ?? v);
       }
+      for (const [k, v] of Object.entries(raw.modes || {})) this.modes.set(Number(k), v);
     } catch {}
   }
 
@@ -209,6 +216,7 @@ export class ClaudeBridge {
         sessions: Object.fromEntries(this.sessions),
         sessionTokens: Object.fromEntries(this.sessionTokens),
         selectedModels: Object.fromEntries(this.selectedModels),
+        modes: Object.fromEntries(this.modes),
       };
       fs.writeFileSync(this.stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
     } catch {}
@@ -240,16 +248,48 @@ export class ClaudeBridge {
     this.saveState();
   }
 
-  setYolo(chatId: number, enabled: boolean): void {
+  async setYolo(chatId: number, enabled: boolean): Promise<void> {
     if (enabled) {
       this.yoloChats.add(chatId);
     } else {
       this.yoloChats.delete(chatId);
     }
+    await this.applyMode(chatId);
   }
 
   isYolo(chatId: number): boolean {
     return this.yoloChats.has(chatId);
+  }
+
+  /** Takes effect right away and turns /yolo off. Returns the mode now in effect. */
+  setMode(chatId: number, mode: ModeChoice): Promise<PermissionMode> {
+    this.modes.set(chatId, mode);
+    this.yoloChats.delete(chatId);
+    this.saveState();
+    return this.applyMode(chatId);
+  }
+
+  /** The permission mode this chat is in, or will start in. */
+  async getMode(chatId: number): Promise<PermissionMode> {
+    return this.live.get(chatId)?.mode ?? this.wantedMode(chatId);
+  }
+
+  private async wantedMode(chatId: number): Promise<PermissionMode> {
+    if (this.isYolo(chatId)) return "default"; // decide() approves everything, while auto mode could still block something
+    const chosen = this.modes.get(chatId);
+    if (chosen) return chosen;
+    // Auto mode doesn't know who is asking, and in a group that can be anyone
+    return chatId < 0 ? "default" : startingMode(this.workingDir);
+  }
+
+  private async applyMode(chatId: number): Promise<PermissionMode> {
+    const mode = await this.wantedMode(chatId);
+    try {
+      return (await this.live.get(chatId)?.setMode(mode)) ?? mode;
+    } catch (error) {
+      console.error(`[${this.tag}] Could not change the permission mode:`, (error as Error).message);
+      return this.live.get(chatId)?.mode ?? mode;
+    }
   }
 
   /** Takes effect with the next message. The conversation carries on. */
@@ -472,7 +512,8 @@ export class ClaudeBridge {
   private async runLive(chatId: number, prompt: string, turn: ActiveTurn): Promise<SDKResultMessage | null> {
     const ask = async () => {
       await this.reloadIfContinuedElsewhere(chatId);
-      const session = this.live.get(chatId) ?? this.startSession(chatId);
+      const mode = await this.wantedMode(chatId);
+      const session = this.live.get(chatId) ?? this.startSession(chatId, mode);
       await session.setModel(this.modelOption(chatId));
       return session.send(prompt, {
         signal: turn.abort.signal,
@@ -517,14 +558,16 @@ export class ClaudeBridge {
     }
   }
 
-  private startSession(chatId: number): LiveSession {
+  private startSession(chatId: number, permissionMode: PermissionMode): LiveSession {
     const resume = this.sessions.get(chatId);
     const session: LiveSession = new LiveSession(
       this.runQuery,
       {
         ...this.queryOptions(chatId),
         ...(resume ? { resume } : {}),
-        canUseTool: (toolName, input, { signal }) => this.decide(chatId, toolName, input, signal, this.activeTurns.get(chatId)),
+        permissionMode,
+        askWhenAutoModeCannotCheck: true, // instead of refusing the call
+        canUseTool: (toolName, input, call) => this.decide(chatId, toolName, input, call, this.activeTurns.get(chatId)),
       },
       {
         onSessionId: (sessionId) => {
@@ -565,7 +608,7 @@ export class ClaudeBridge {
         ...this.queryOptions(chatId),
         ...(maxTurns ? { maxTurns } : {}),
         abortController: turn.abort,
-        canUseTool: (toolName, input, { signal }) => this.decide(chatId, toolName, input, signal, turn, true),
+        canUseTool: (toolName, input, call) => this.decide(chatId, toolName, input, call, turn, true),
       },
     });
     for await (const message of q) {
@@ -588,7 +631,7 @@ export class ClaudeBridge {
       permissionMode: "default",
       // Without this the SDK sends a minimal prompt instead of Claude Code's
       systemPrompt: { type: "preset", preset: "claude_code", ...(chatId < 0 ? { append: GROUP_CHAT_PROMPT } : {}) },
-      settingSources: ["user", "project", "local"],
+      settingSources: SETTING_SOURCES,
       // Unless they are named here, Claude searches through Bash instead, which
       // needs approval far more often
       allowedTools: ["Grep", "Glob"],
@@ -600,7 +643,7 @@ export class ClaudeBridge {
     chatId: number,
     toolName: string,
     input: Record<string, unknown>,
-    signal: AbortSignal,
+    { signal, suggestions = [], suppressAlwaysAllowRule, matchedAskRule, autoModeUnchecked }: ToolCallInfo,
     turn: ActiveTurn | undefined, // undefined when Claude is working by itself
     approveAll = this.isYolo(chatId)
   ): Promise<PermissionResult> {
@@ -611,7 +654,6 @@ export class ClaudeBridge {
     };
     const allow: PermissionResult = { behavior: "allow", updatedInput: input };
     const deny = (message: string): PermissionResult => ({ behavior: "deny", message });
-    const detail = toolDetail(toolName, input);
 
     // Relay questions to the user and collect the answers
     if (toolName === "AskUserQuestion") {
@@ -639,24 +681,36 @@ export class ClaudeBridge {
       return approved ? allow : deny("User rejected the plan via Telegram");
     }
 
+    // The user's own rule asks for a person here. So does auto mode: it settles
+    // everything else by itself, without coming to us.
+    const needsPerson = !!matchedAskRule || !!autoModeUnchecked || this.live.get(chatId)?.mode === "auto";
     const key = approvalKey(toolName, input);
-    const approvedBefore = this.sessionApprovals.get(chatId)?.has(key);
-    if (approveAll || approvedBefore || AUTO_APPROVE_TOOLS.includes(toolName)) {
-      logTool(approvedBefore ? `${toolName} (session-approved)` : toolName, detail, this.tag);
-      status(formatToolStatus(toolName, toolStatusDetail(toolName, input)));
-      return allow;
-    }
+    const approvedBefore = this.sessionApprovals.get(chatId)?.has(key) || AUTO_APPROVE_TOOLS.includes(toolName);
+    if (approveAll || (approvedBefore && !needsPerson)) return allow;
 
-    logTool(`${toolName} (awaiting approval)`, detail, this.tag);
+    // "Always Allow" does the same as in the CLI. Only in groups, where anyone can
+    // press the button, it isn't saved to the project.
+    const updates = chatId < 0 ? suggestions.map((update) => ({ ...update, destination: "session" as const })) : suggestions;
+    const covered = describeUpdates(updates);
+    const alwaysAllows =
+      needsPerson || suppressAlwaysAllowRule
+        ? null
+        : covered ?? `${toolName === "Bash" ? "this exact command" : `every use of ${toolName}`} until you send /new`;
+
+    logTool(`${toolName} (awaiting approval)`, toolDetail(toolName, input), this.tag);
     status("Waiting for approval...");
     const answer = await unlessAborted<Approval>(
-      ask ? ask.onToolApproval(toolName, input) : this.background?.onToolApproval(chatId, toolName, input) ?? Promise.resolve("deny"),
+      ask
+        ? ask.onToolApproval(toolName, input, alwaysAllows)
+        : this.background?.onToolApproval(chatId, toolName, input, alwaysAllows) ?? Promise.resolve("deny"),
       signal,
       "deny"
     );
     logApproval(toolName, answer, this.tag);
     if (answer === "deny") return deny("User denied this action via Telegram");
-    if (answer === "always") {
+    status(formatToolStatus(toolName, toolStatusDetail(toolName, input)));
+    if (answer === "always" && alwaysAllows) {
+      if (covered) return { ...allow, updatedPermissions: updates };
       const approvals = this.sessionApprovals.get(chatId) ?? new Set();
       this.sessionApprovals.set(chatId, approvals.add(key));
     }
