@@ -91,6 +91,7 @@ export function fakeQuery({
   setModelDelayMs = 0,
   unknownSessions = [] as string[],
   modelsWithoutAuto = [] as string[],
+  commands = [] as Array<{ name: string; description: string; argumentHint?: string; aliases?: string[] }>,
 } = {}) {
   const sessions: FakeSession[] = [];
   const calls: FakeCall[] = [];
@@ -208,6 +209,7 @@ export function fakeQuery({
       applyFlagSettings: async ({ effortLevel }: { effortLevel?: string | null }) => {
         if (effortLevel !== undefined) session.effort = effortLevel;
       },
+      supportedCommands: async () => commands.map((c) => ({ argumentHint: "", ...c })),
       supportedModels: async () => [
         { value: "default", displayName: "Default (recommended)", description: "", supportedEffortLevels: ["low", "high", "max"] },
         { value: "opus", displayName: "Opus 9", description: "", supportedEffortLevels: ["low", "high", "max"] },

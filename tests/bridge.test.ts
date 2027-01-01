@@ -413,6 +413,37 @@ describe("ClaudeBridge - effort", () => {
   });
 });
 
+describe("ClaudeBridge - Claude's commands", () => {
+  const deploy = { name: "deploy-it", description: "Deploy (project)" };
+  const other = { name: "other", description: "Other (project)", argumentHint: "" };
+
+  it("are read without running the project's hooks or servers", async () => {
+    const { sdk, bridge } = setup(home, { commands: [deploy] });
+    assert.equal((await bridge.listCommands()).realName("deploy_it"), "deploy-it");
+    await bridge.listCommands();
+    assert.equal(sdk.sessions.length, 1, "asked once");
+    const { options } = sdk.sessions[0];
+    assert.equal(options.strictMcpConfig, true);
+    assert.deepEqual(options.settings, { disableAllHooks: true });
+    assert.deepEqual(options.settingSources, ["user", "project", "local"]);
+    assert.equal(sdk.sessions[0].closed, true);
+  });
+
+  it("are announced when a conversation brings new ones, and only then", async () => {
+    const { sdk, bridge } = setup(home, { commands: [deploy] });
+    const menus: string[][] = [];
+    bridge.onCommandsChanged = (commands) => menus.push(commands.from("project").map((c) => c.command));
+    await bridge.listCommands();
+    const done = bridge.sendMessage(CHAT, "hi", callbacks());
+    const call = await sdk.started(1);
+    call.session.emit({ type: "system", subtype: "commands_changed", commands: [{ argumentHint: "", ...deploy }, other] });
+    call.finish();
+    await done;
+    assert.deepEqual(menus, [["deploy_it"], ["deploy_it", "other"]]);
+    assert.equal((await bridge.listCommands()).realName("other"), "other");
+  });
+});
+
 describe("ClaudeBridge - plan limits", () => {
   // The shape Claude Code sends, as seen with a real account
   const limit = (info: Record<string, unknown>) => ({

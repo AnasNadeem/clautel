@@ -48,6 +48,9 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
     sent.push({ method, payload: payload as Record<string, any> });
     if (method === "getFile") return { ok: true, result: { file_id: "f", file_unique_id: "u", file_path: "docs/file.txt" } } as never;
     if (method === "getChatMember") return { ok: true, result: { status: "member" } } as never;
+    if (method === "sendMessageDraft" && (payload as { chat_id: number }).chat_id < 0) {
+      return { ok: false, error_code: 400, description: "Bad Request: TEXTDRAFT_PEER_INVALID" } as never; // private chats only
+    }
     return { ok: true, result: { message_id: sent.length } } as never;
   });
   globalThis.fetch = (async () => new Response("file contents")) as typeof fetch;
@@ -59,18 +62,21 @@ function setup(options?: Parameters<typeof fakeQuery>[0]) {
     bot.handleUpdate({ update_id: ++updateId, message: { message_id: ++updateId, date: 0, chat, from, ...content } } as never);
   const command = (text: string) =>
     message({ text, entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] });
-  const press = (data: string, by = from, where: Record<string, unknown> = chat) =>
+  const press = (data: string, by = from, where: Record<string, unknown> = chat, messageId = 1) =>
     bot.handleUpdate({
       update_id: ++updateId,
-      callback_query: { id: "1", from: by, chat_instance: "1", data, message: { message_id: 1, date: 0, chat: where, text: "x" } },
+      callback_query: { id: "1", from: by, chat_instance: "1", data, message: { message_id: messageId, date: 0, chat: where, text: "x" } },
     } as never);
+  /** Telegram's own Stop button, on a reply that is being written. */
+  const pressStop = (draftId: number, where: Record<string, unknown> = chat) =>
+    bot.handleUpdate({ update_id: ++updateId, stopped_message_generation: { chat: where, draft_id: draftId } } as never);
   const document = (name: string) => message({ document: { file_id: "f", file_unique_id: "u", file_name: name } });
   const edits = () => sent.filter((s) => s.method === "editMessageText").map((s) => String(s.payload.text));
   const drafts = () => sent.filter((s) => s.method === "sendMessageDraft").map((s) => String(s.payload.text));
   const texts = () => sent.filter((s) => s.method === "sendMessage").map((s) => String(s.payload.text));
   const buttons = () => sent.flatMap((s) => (s.payload.reply_markup?.inline_keyboard ?? []).flat()) as Array<{ text: string; callback_data: string }>;
 
-  return { sdk, bridge, openPorts, message, command, press, document, texts, drafts, edits, buttons, from };
+  return { sdk, bridge, openPorts, sent, message, command, press, pressStop, document, texts, drafts, edits, buttons, from };
 }
 
 const fileIn = (prompt: string) => prompt.match(/saved at (\S+)/)![1];
@@ -235,6 +241,72 @@ describe("worker - Claude's own commands", () => {
     await env.command("/effort");
     assert.deepEqual(env.buttons(), []);
     assert.match(env.texts().at(-1)!, /no effort levels/);
+  });
+});
+
+describe("worker - commands of the project", () => {
+  const commands = [
+    { name: "build-fix", description: "Fix the <build> (project)", argumentHint: "[target]" },
+    { name: "new-feature", description: "Plan a feature (project)" },
+    { name: "brag", description: "Make a video (user)" },
+    { name: "code-review", description: "Review the diff" },
+  ];
+  const group = { id: GROUP, type: "group", title: "Team" };
+  beforeEach(() => (env = setup({ commands })));
+
+  it("reach Claude under their real names", async () => {
+    await env.command("/build_fix web app");
+    const first = await env.sdk.started(1);
+    assert.equal(first.prompt, "/build-fix web app");
+    first.finish();
+    await until(() => !env.bridge.isProcessing(OWNER), "the reply");
+    await env.command("/code_review");
+    assert.equal((await env.sdk.started(2)).prompt, "/code-review");
+  });
+
+  it("work in a group, also when picked from the menu", async () => {
+    await activateTestLicense("max");
+    try {
+      await env.message({ chat: group, text: "/build_fix@test_bot web", entities: [{ type: "bot_command", offset: 0, length: 19 }] });
+      assert.equal((await env.sdk.started(1)).prompt, "/build-fix web");
+    } finally {
+      await activateTestLicense();
+    }
+  });
+
+  it("aren't mistaken for ours when they start the same", async () => {
+    // Telegram ends a command at the first hyphen, so it marks only "/new" here
+    await env.message({ text: "/new-feature dark mode", entities: [{ type: "bot_command", offset: 0, length: 4 }] });
+    assert.equal((await env.sdk.started(1)).prompt, "/new-feature dark mode");
+  });
+
+  it("stay as typed when Claude doesn't know them", async () => {
+    await env.command("/no_such_thing at all");
+    assert.equal((await env.sdk.started(1)).prompt, "/no_such_thing at all");
+  });
+
+  it("are listed by /commands, the personal ones only in private", async () => {
+    await env.command("/commands");
+    const list = env.texts().at(-1)!;
+    assert.match(list, /\/build_fix \[target\] — Fix the &lt;build&gt;\n/);
+    assert.match(list, /\/brag — Make a video/);
+    assert.doesNotMatch(list, /code_review —/);
+
+    await activateTestLicense("max");
+    try {
+      await env.message({ chat: group, text: "/commands", entities: [{ type: "bot_command", offset: 0, length: 9 }] });
+      assert.match(env.texts().at(-1)!, /build_fix/);
+      assert.doesNotMatch(env.texts().at(-1)!, /brag/);
+    } finally {
+      await activateTestLicense();
+    }
+    assert.equal(env.sdk.calls.length, 0, "none of this is a message to Claude");
+  });
+
+  it("/commands says how to add some when there are none", async () => {
+    env = setup();
+    await env.command("/commands");
+    assert.match(env.texts().at(-1)!, /\.claude\/commands/);
   });
 });
 

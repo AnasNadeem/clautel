@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { InlineKeyboard, type Bot, type Context } from "grammy";
+import { InlineKeyboard, type Bot, type Context, type Filter } from "grammy";
 import { createBot } from "./telegram.js";
 import { config, DATA_DIR } from "./config.js";
 import { ClaudeBridge, EFFORT_LEVELS } from "./claude.js";
+import type { OwnCommand } from "./commands.js";
 import type { BotConfig } from "./store.js";
 import { TunnelManager, parsePort } from "./tunnel.js";
 import {
@@ -187,6 +188,9 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     await next();
   });
 
+  // Telegram ends a command at the first "-" or ":", so /new-feature would run our /new
+  bot.on("message:text", (ctx, next) => (/^\/\w+[:.-]\w/.test(ctx.message.text) ? onText(ctx) : next()));
+
   function getSenderTag(ctx: Context): string | undefined {
     if (ctx.chat?.type === "private") return undefined;
     const from = ctx.from;
@@ -215,7 +219,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     "/compact — Summarize the conversation to free up context\n" +
     "/context — Show what fills the context\n" +
     "/usage — Show how much of your plan you've used\n" +
-    "Your skills and project commands work too, for example /code-review\n\n" +
+    "/commands — List your project's commands and skills\n\n" +
     "<b>Live Preview:</b>\n" +
     "/preview [port] — Start dev server and open live preview\n" +
     "/close — Close active preview tunnel\n\n" +
@@ -347,6 +351,25 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         (yolo ? "\n\nChoosing a mode turns YOLO off." : ""),
       { parse_mode: "HTML", reply_markup: keyboard }
     );
+  });
+
+  bot.command("commands", async (ctx) => {
+    const commands = await bridge.listCommands({ refresh: true });
+    const list = (title: string, entries: OwnCommand[]) =>
+      `<b>${title}</b>\n` +
+      entries
+        .map((c) => [`/${c.command} ${escapeHtml(c.argumentHint)}`.trim(), escapeHtml(c.description)].filter(Boolean).join(" — "))
+        .join("\n");
+    const project = commands.from("project");
+    const personal = ctx.chat.type === "private" ? commands.from("user") : [];
+    const text = [
+      project.length > 0
+        ? list("This project", project)
+        : "This project has no commands of its own. To add one, create <code>.claude/commands/name.md</code> in it.",
+      ...(personal.length > 0 ? [list("Yours, in every project", personal)] : []),
+      "Claude's built-in commands work too, such as /code_review.",
+    ].join("\n\n");
+    for (const part of splitMessage(text)) await ctx.reply(part, { parse_mode: "HTML" });
   });
 
   bot.command("cancel", async (ctx) => {
@@ -1114,7 +1137,18 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     } catch {}
   }
 
-  bot.on("message:text", (ctx) => {
+  /** A typed command as Claude knows it: /build_fix@my_bot becomes /build-fix. */
+  async function toClaudeCommand(text: string): Promise<string> {
+    // In groups, Telegram's menu adds the bot's name
+    const [typed, name, addressee] = text.match(/^\/([\w:.-]+)(?:@(\w+))?(?=\s|$)/) ?? [];
+    if (!typed || (addressee && addressee !== bot.botInfo.username)) return text;
+    const real = (await bridge.listCommands()).realName(name) ?? (await bridge.listCommands({ refresh: true })).realName(name);
+    return `/${real ?? name}${text.slice(typed.length)}`;
+  }
+
+  bot.on("message:text", onText);
+
+  async function onText(ctx: Filter<Context, "message:text">): Promise<void> {
     const chatId = ctx.chat.id;
 
     // Reset tunnel inactivity timer on any bot activity
@@ -1154,14 +1188,11 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     }
 
     const replyCtx = extractReplyContext(ctx);
-    // In groups, Telegram's menu adds the bot's name: /compact@my_bot
-    const [command] = ctx.message.text.split(/\s/, 1);
-    const atMe = `@${ctx.me.username}`;
-    const text = /^\/\w/.test(command) && command.endsWith(atMe) ? ctx.message.text.replace(atMe, "") : ctx.message.text;
-    const prompt = replyCtx + text;
-    logUser(ctx.message.text, tag);
+    const typed = ctx.message.text;
+    const prompt = replyCtx + (typed.startsWith("/") ? await toClaudeCommand(typed) : typed);
+    logUser(typed, tag);
     handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx));
-  });
+  }
 
   bot.on("message:document", async (ctx) => {
     const chatId = ctx.chat.id;
