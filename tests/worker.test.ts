@@ -310,6 +310,80 @@ describe("worker - commands of the project", () => {
   });
 });
 
+describe("worker - the Stop button", () => {
+  const group = { id: GROUP, type: "group", title: "Team" };
+  const drafts = () => env.sent.filter((s) => s.method === "sendMessageDraft" && String(s.payload.text).trim());
+
+  it("is Telegram's own in private chats, and keeps what Claude wrote", async () => {
+    await env.message({ text: "write a poem" });
+    const call = await env.sdk.started(1);
+    call.stream("Roses are **red**");
+    await until(() => env.drafts().some((t) => /Roses/.test(t)), "the text so far");
+    assert.ok(drafts().every((d) => d.payload.can_stop && d.payload.keep_on_stop));
+
+    await env.pressStop(drafts().at(-1)!.payload.draft_id);
+    await until(() => env.texts().includes("Stopped."), "the confirmation");
+    assert.equal(call.session.interrupts, 1);
+    assert.deepEqual(env.texts().slice(-2), ["Roses are <b>red</b>", "Stopped."]);
+  });
+
+  it("stops only this reply, so a waiting message is next", async () => {
+    await env.message({ text: "one" });
+    await env.sdk.started(1);
+    await env.message({ text: "two" });
+    await env.pressStop(drafts().at(-1)!.payload.draft_id);
+    assert.equal((await env.sdk.started(2)).prompt, "two");
+  });
+
+  it("is a button on the status message in groups", async () => {
+    await activateTestLicense("max");
+    try {
+      await env.message({ chat: group, text: "long task" });
+      const call = await env.sdk.started(1);
+      const status = env.sent.findIndex((s) => s.method === "sendMessage" && s.payload.text === "Thinking...") + 1;
+      assert.ok(status > 0);
+      assert.deepEqual(env.buttons().map((b) => b.text), ["Stop"]);
+      call.stream("Working on it");
+      await until(() => env.edits().some((t) => /Working/.test(t)), "the text so far");
+      const edit = env.sent.filter((s) => s.method === "editMessageText").at(-1)!;
+      assert.equal(edit.payload.reply_markup.inline_keyboard[0][0].text, "Stop", "an edit without buttons would remove it");
+
+      await activateTestLicense("max"); // the first message lowered it to this account's own plan
+      await env.press("stop", env.from, group, status + 500); // on the message of an older reply
+      assert.equal(call.session.interrupts, 0);
+      await env.press("stop", env.from, group, status);
+      await until(() => env.texts().includes("Stopped."), "the confirmation");
+      assert.equal(call.session.interrupts, 1);
+    } finally {
+      await activateTestLicense();
+    }
+  });
+
+  it("ignores other people's chats", async () => {
+    await env.message({ text: "one" });
+    const call = await env.sdk.started(1);
+    const before = env.sent.length;
+    await env.pressStop(1, { id: 555, type: "private", first_name: "Stranger" });
+    assert.equal(call.session.interrupts, 0);
+    assert.equal(env.sent.length, before);
+  });
+
+  it("stays during a long command: Telegram removes a draft after 30 seconds", async () => {
+    const shown = () => env.drafts().filter((t) => t === "Running the tests").length;
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+    try {
+      await env.message({ text: "test it" });
+      (await env.sdk.started(1)).stream("Running the tests");
+      await new Promise((resolve) => setTimeout(resolve, 400)); // drafts are sent every 300 ms
+      assert.equal(shown(), 1);
+      mock.timers.tick(29_000);
+    } finally {
+      mock.timers.reset();
+    }
+    await until(() => shown() > 1, "the draft to be sent again");
+  });
+});
+
 describe("worker - /mode", () => {
   it("shows the mode and changes it", async () => {
     await env.command("/mode");

@@ -61,6 +61,8 @@ Then DM each worker bot directly to use Claude Code:
 | `/cancel` | Abort current operation and drop waiting messages |
 | `/feedback` | Send feedback or report an issue |
 
+To stop a reply while Claude is writing it, tap **Stop**. What Claude wrote so far stays in the chat.
+
 ### Your own commands
 
 The commands and skills in your project's `.claude/commands` and `.claude/skills` appear in the bot's menu. Telegram allows only letters, digits and `_` there, so `/build-fix` is listed as `/build_fix`. Both work.

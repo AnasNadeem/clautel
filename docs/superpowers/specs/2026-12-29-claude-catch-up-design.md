@@ -132,10 +132,13 @@ Done:
   terminal. Telegram's names can't contain `-` or `:`, and Claude doesn't know
   `/build_fix`, so the bot translates it back to `/build-fix`. Asking for the list skips
   the project's hooks and MCP servers, which would otherwise run each time the bot starts.
+- **A Stop button.** In private chats it is Telegram's own button for streamed drafts. In
+  groups, which have no drafts, it is a button on the message being written. It stops only
+  the current reply; `/cancel` also drops the waiting messages.
 
 Planned:
 
-- A Stop button, and Telegram's richer message formatting
+- Telegram's richer message formatting
 
 ## Testing
 

@@ -24,6 +24,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "config.json");
 
 const TYPING_INTERVAL_MS = 4000;
 const EDIT_DEBOUNCE_MS = 1500;
+const DRAFT_REFRESH_MS = 20_000; // Telegram removes a draft 30 seconds after its last update
 const DRAFT_DEBOUNCE_MS = 300; // Faster updates for sendMessageDraft (no flicker)
 const APPROVAL_TIMEOUT_MS = 2 * 60 * 60 * 1000; // 2 hours — users interact async on mobile
 const FETCH_TIMEOUT_MS = 30_000;
@@ -49,6 +50,9 @@ const REPLY_PREVIEW_MAX = 500;
 const STREAM_MAX_LEN = 4000;
 const FEEDBACK_FORM_URL = "https://forms.gle/5r3j1uqK4YP7KWSA9";
 const NGROK_SETUP_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes to paste ngrok token
+const STOP_KEYBOARD = new InlineKeyboard().text("Stop", "stop");
+
+type ReplyFn = (text: string, other?: { reply_markup?: InlineKeyboard }) => Promise<{ message_id: number }>;
 
 export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelManager: TunnelManager, scheduleManager: ScheduleManager): Bot {
   const bot = createBot(botConfig.token);
@@ -78,13 +82,16 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
   >();
   const pendingNgrokSetup = new Map<number, { port: number | null; timer: NodeJS.Timeout }>();
   const pendingScheduleConfirm = new Map<number, { schedule: Omit<Schedule, "id" | "createdAt" | "lastRunAt">; timer: NodeJS.Timeout }>();
+  /** The reply being written in each chat, for the Stop button. */
+  const activeReplies = new Map<number, { draftId: () => number | null; messageId: () => number | null; stop: () => void }>();
+  let draftCounter = 0;
   let approvalCounter = 0;
   let retryCounter = 0;
 
   // Message queue for handling concurrent requests
   interface QueuedMessage {
     prompt: string;
-    replyFn: (text: string) => Promise<{ message_id: number }>;
+    replyFn: ReplyFn;
     senderTag?: string;
     files: string[]; // temp files the prompt refers to
   }
@@ -166,6 +173,13 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       return false;
     }
   }
+
+  // Telegram's own Stop button. Names no user, but only the owner's private chat has drafts.
+  bot.on("stopped_message_generation", (ctx) => {
+    const { chat, draft_id } = ctx.update.stopped_message_generation;
+    const reply = activeReplies.get(chat.id);
+    if (reply?.draftId() === draft_id) reply.stop();
+  });
 
   // Auth guard — private: owner-only; group: Max plan + owner must be in group
   bot.use(async (ctx, next) => {
@@ -615,7 +629,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
 
   function startPreview(chatId: number): void {
     logUser("[preview] start dev server", tag);
-    handlePrompt(chatId, PREVIEW_PROMPT, (text) => bot.api.sendMessage(chatId, text));
+    handlePrompt(chatId, PREVIEW_PROMPT, (text, other) => bot.api.sendMessage(chatId, text, other));
   }
 
   bot.command("preview", async (ctx) => {
@@ -797,7 +811,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     onPlanApproval: askPlanApproval,
   });
 
-  function handlePrompt(chatId: number, prompt: string, replyFn: (text: string) => Promise<{ message_id: number }>, senderTag?: string, files: string[] = []) {
+  function handlePrompt(chatId: number, prompt: string, replyFn: ReplyFn, senderTag?: string, files: string[] = []) {
     (async () => {
       // License check — gate every query
       const licenseCheck = checkLicenseForQuery();
@@ -834,24 +848,40 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       await bot.api.sendChatAction(chatId, "typing");
 
       // Draft streaming state
-      let draftId = 1;
+      let draftId = ++draftCounter;
+      const draftOptions = { can_stop: true, keep_on_stop: true };
       let draftSupported = true;
       let draftActive = false;
       let thinkingMsgId: number | null = null;
 
       // Try sendMessageDraft first (smooth animated streaming, DM-only)
       try {
-        await bot.api.sendMessageDraft(chatId, draftId, "Thinking...");
+        await bot.api.sendMessageDraft(chatId, draftId, "Thinking...", draftOptions);
         draftActive = true;
       } catch {
         // Draft not supported (group chat, old client) — fall back to editMessageText
         draftSupported = false;
-        const thinking = await replyFn("Thinking...");
+        const thinking = await replyFn("Thinking...", { reply_markup: STOP_KEYBOARD });
         thinkingMsgId = thinking.message_id;
       }
 
+      let stopped = false;
+      const reply = {
+        draftId: () => (draftActive ? draftId : null),
+        messageId: () => thinkingMsgId,
+        stop: () => {
+          stopped = true;
+          bridge.cancelQuery(chatId);
+        },
+      };
+      activeReplies.set(chatId, reply);
+
       const typingInterval = setInterval(() => {
         bot.api.sendChatAction(chatId, "typing").catch(() => {});
+        if (draftActive && paused === 0 && Date.now() - lastEditTime >= DRAFT_REFRESH_MS) {
+          lastEditedText = "";
+          void doEdit();
+        }
       }, TYPING_INTERVAL_MS);
 
       let buffer = "";
@@ -865,6 +895,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
           clearTimeout(editTimer);
           editTimer = null;
         }
+        if (stopped) return;
         lastEditTime = Date.now();
 
         // Build plain text content (used for drafts and as fallback)
@@ -884,13 +915,13 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         // Draft path: smooth animated streaming via sendMessageDraft
         if (draftSupported && draftActive) {
           try {
-            await bot.api.sendMessageDraft(chatId, draftId, plainContent);
+            await bot.api.sendMessageDraft(chatId, draftId, plainContent, draftOptions);
             return;
           } catch {
             // Draft failed mid-stream — fall back permanently for this request
             draftSupported = false;
             draftActive = false;
-            const msg = await replyFn(plainContent);
+            const msg = await replyFn(plainContent, { reply_markup: STOP_KEYBOARD });
             thinkingMsgId = msg.message_id;
             return;
           }
@@ -914,10 +945,11 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         try {
           await bot.api.editMessageText(chatId, thinkingMsgId, htmlContent, {
             parse_mode: "HTML",
+            reply_markup: STOP_KEYBOARD,
           });
         } catch {
           try {
-            await bot.api.editMessageText(chatId, thinkingMsgId, plainContent);
+            await bot.api.editMessageText(chatId, thinkingMsgId, plainContent, { reply_markup: STOP_KEYBOARD });
           } catch {}
         }
       };
@@ -954,7 +986,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         }
         const answer = await ask();
         paused--;
-        if (draftActive) draftId++; // fresh draft for what is streamed next
+        if (draftActive) draftId = ++draftCounter; // fresh draft for what is streamed next
         return answer;
       };
 
@@ -1075,6 +1107,8 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         },
       });
 
+      if (activeReplies.get(chatId) === reply) activeReplies.delete(chatId);
+
       // Done with the files, unless a newer message has already replaced them
       if (!failed && retryFiles.get(chatId) === files) setRetryFiles(chatId, []);
 
@@ -1085,13 +1119,17 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         if (draftActive) {
           // Clear draft ghost, then send "Cancelled." as a real message
           await bot.api.sendMessageDraft(chatId, draftId, " ").catch(() => {});
-          await bot.api.sendMessage(chatId, "Cancelled.").catch(() => {});
+          if (!stopped) await bot.api.sendMessage(chatId, "Cancelled.").catch(() => {});
         } else if (thinkingMsgId) {
           try {
             await bot.api.deleteMessage(chatId, thinkingMsgId);
           } catch {
             await bot.api.editMessageText(chatId, thinkingMsgId, "Cancelled.").catch(() => {});
           }
+        }
+        if (stopped) {
+          if (buffer.trim()) await sendMarkdown(chatId, buffer); // keep what Claude wrote, like the CLI
+          await bot.api.sendMessage(chatId, "Stopped.").catch(() => {});
         }
       }
 
@@ -1191,7 +1229,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     const typed = ctx.message.text;
     const prompt = replyCtx + (typed.startsWith("/") ? await toClaudeCommand(typed) : typed);
     logUser(typed, tag);
-    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx));
+    handlePrompt(chatId, prompt, (text, other) => ctx.reply(text, other), getSenderTag(ctx));
   }
 
   bot.on("message:document", async (ctx) => {
@@ -1226,7 +1264,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     const replyCtx = extractReplyContext(ctx);
     const prompt = replyCtx + `I've sent you a file saved at ${tmpFile}\n\nPlease read that file, then respond to this: ${caption}`;
 
-    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx), [tmpFile]);
+    handlePrompt(chatId, prompt, (text, other) => ctx.reply(text, other), getSenderTag(ctx), [tmpFile]);
   });
 
   bot.on("message:photo", async (ctx) => {
@@ -1261,7 +1299,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
     const replyCtx = extractReplyContext(ctx);
     const prompt = replyCtx + `I've sent you an image saved at ${tmpFile}\n\nPlease read/view that image file, then respond to this: ${caption}`;
 
-    handlePrompt(chatId, prompt, (text) => ctx.reply(text), getSenderTag(ctx), [tmpFile]);
+    handlePrompt(chatId, prompt, (text, other) => ctx.reply(text, other), getSenderTag(ctx), [tmpFile]);
   });
 
   // Callback query handler for Approve/Deny, model selection, retry, browser
@@ -1333,6 +1371,15 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
         { parse_mode: "HTML" }
       ).catch(() => {});
       await ctx.answerCallbackQuery(`Switched to ${label}`).catch(() => {});
+      return;
+    }
+
+    // The Stop button in groups. Telegram's own one in private chats is an update of its own.
+    if (data === "stop") {
+      const reply = activeReplies.get(ctx.chat!.id);
+      const current = reply?.messageId() === ctx.callbackQuery.message?.message_id;
+      if (current) reply?.stop();
+      await ctx.answerCallbackQuery(current ? "Stopping..." : "This reply has already ended.").catch(() => {});
       return;
     }
 
@@ -1491,7 +1538,7 @@ export function createWorker(botConfig: BotConfig, bridge: ClaudeBridge, tunnelM
       handlePrompt(
         chatId,
         lastPrompt,
-        (text) => bot.api.sendMessage(chatId, text),
+        (text, other) => bot.api.sendMessage(chatId, text, other),
         undefined,
         retryFiles.get(chatId)
       );
