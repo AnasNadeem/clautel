@@ -46,6 +46,7 @@ Then DM each worker bot directly to use Claude Code:
 | `/model` | Switch model, keeping the conversation |
 | `/mode` | Choose when Claude asks for approval |
 | `/effort` | Choose how thoroughly Claude thinks |
+| `/commands` | List your project's commands and skills |
 | `/compact` | Summarize the conversation to free up context |
 | `/context` | Show what fills the context |
 | `/usage` | Show how much of your plan you've used |
@@ -57,10 +58,16 @@ Then DM each worker bot directly to use Claude Code:
 | `/preview <port>` | Open tunnel to a running server |
 | `/close` | Close active preview tunnel |
 | `/new` | Start a fresh session and stop anything Claude left running |
-| `/cancel` | Abort current operation |
+| `/cancel` | Abort current operation and drop waiting messages |
 | `/feedback` | Send feedback or report an issue |
 
-Your skills and project commands work too: type them as in the terminal, for example `/code-review`. Claude Code's commands that need a terminal, such as `/permissions`, don't.
+To stop a reply while Claude is writing it, tap **Stop**. What Claude wrote so far stays in the chat.
+
+### Your own commands
+
+The commands and skills in your project's `.claude/commands` and `.claude/skills` appear in the bot's menu. Telegram allows only letters, digits and `_` there, so `/build-fix` is listed as `/build_fix`. Both work.
+
+Your personal commands from `~/.claude` and Claude Code's built-in ones, such as `/code-review`, work too. Commands that need a terminal, such as `/permissions`, don't.
 
 ### Approvals
 

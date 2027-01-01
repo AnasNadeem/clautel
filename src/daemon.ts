@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ClaudeBridge } from "./claude.js";
+import { ClaudeCommands } from "./commands.js";
 import { createManager } from "./manager.js";
 import { createWorker } from "./worker.js";
 import { loadBots, addBot, removeBot } from "./store.js";
@@ -20,27 +21,7 @@ const LOG_CHECK_INTERVAL_MS = 60 * 60_000;
 
 let scheduleManager: ScheduleManager;
 let licenseTimer: NodeJS.Timeout | null = null;
-
-const WORKER_COMMANDS = [
-  { command: "new",        description: "Start a fresh session" },
-  { command: "model",      description: "Switch Claude model" },
-  { command: "mode",       description: "Choose when Claude asks for approval" },
-  { command: "effort",     description: "Choose how thoroughly Claude thinks" },
-  { command: "compact",    description: "Summarize the conversation to free up context" },
-  { command: "context",    description: "Show what fills the context" },
-  { command: "usage",      description: "Show how much of your plan you've used" },
-  { command: "cost",       description: "Show token usage for this session" },
-  { command: "session",    description: "Get session ID to resume in CLI" },
-  { command: "resume",     description: "Resume a CLI session in Telegram" },
-  { command: "cancel",     description: "Abort the current operation" },
-  { command: "feedback",   description: "Send feedback or report an issue" },
-  { command: "help",       description: "Show help" },
-  { command: "preview",    description: "Open live preview tunnel to your dev server" },
-  { command: "close",      description: "Close active preview tunnel" },
-  { command: "schedule",   description: "Add a scheduled task" },
-  { command: "schedules",  description: "List scheduled tasks" },
-  { command: "unschedule", description: "Remove a scheduled task" },
-];
+let menus: Promise<void> = Promise.resolve();
 
 const MANAGER_COMMANDS = [
   { command: "bots",         description: "List active worker bots" },
@@ -62,10 +43,17 @@ const workers = new WorkerPool(
     return { config: botConfig, bot, bridge, tunnelManager };
   },
   {
-    onStart: ({ config: { username, workingDir }, bot }) => {
+    onStart: ({ config: { username, workingDir }, bot, bridge }) => {
       console.log(`Worker started: @${username} → ${workingDir}`);
       if (!fs.existsSync(workingDir)) console.warn(`[${username}] Project folder not found: ${workingDir}`);
-      bot.api.setMyCommands(WORKER_COMMANDS).catch((err) => console.error(`[${username}] Could not set the command menu:`, err.message));
+      const setMenu = (commands: ClaudeCommands) => {
+        bot.api.setMyCommands(commands.menu()).catch((err) => console.error(`[${username}] Could not set the command menu:`, err.message));
+      };
+      // One bot after the other, because each starts a Claude process for a moment
+      menus = menus.then(async () => {
+        setMenu(bridge.hasProjectCommands() ? await bridge.listCommands() : new ClaudeCommands([]));
+        bridge.onCommandsChanged = setMenu;
+      });
     },
   }
 );

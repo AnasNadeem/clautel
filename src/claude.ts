@@ -8,13 +8,16 @@ import type {
   Options,
   PermissionMode,
   PermissionResult,
+  Query,
   SDKRateLimitInfo,
   SDKResultMessage,
+  SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
 import { claudeEnv } from "./env.js";
 import { logTool, logApproval } from "./log.js";
 import { checkLicenseForQuery } from "./license.js";
+import { ClaudeCommands } from "./commands.js";
 import { SETTING_SOURCES, describeUpdates, startingMode, type ModeChoice } from "./permissions.js";
 import { LiveSession } from "./session.js";
 import { TurnReporter, formatToolStatus, toolDetail, toolStatusDetail } from "./turn.js";
@@ -22,7 +25,7 @@ import { TurnReporter, formatToolStatus, toolDetail, toolStatusDetail } from "./
 const COOLDOWN_MS = 2000;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // an idle Claude process holds about 170 MB
 const INTERRUPT_TIMEOUT_MS = 5000;
-const MODEL_LIST_TIMEOUT_MS = 15_000;
+const ASK_TIMEOUT_MS = 15_000;
 const OWN_WRITES_MS = 2000; // Claude may still write to the session file just after a turn
 
 const AUTO_APPROVE_TOOLS = [
@@ -205,6 +208,9 @@ export class ClaudeBridge {
   private limitWarnings = new Set<string>(); // already sent
   private background?: BackgroundCallbacks;
   private models?: ModelChoice[];
+  private commands?: ClaudeCommands;
+  /** Called when the project's own commands become known, and when they change. */
+  onCommandsChanged?: (commands: ClaudeCommands) => void;
   private modelEfforts = new Map<string, EffortLevel[]>(); // for every model Claude Code knows
 
   constructor(
@@ -360,20 +366,8 @@ export class ClaudeBridge {
   async listModels(): Promise<ModelChoice[]> {
     if (this.models) return this.models;
 
-    const idle = (async function* () {
-      await new Promise(() => {}); // never sends anything
-    })() as AsyncIterable<never>;
-    const q = this.runQuery({
-      prompt: idle,
-      options: { env: this.env, cwd: this.workingDir, settingSources: ["user"], persistSession: false },
-    });
     try {
-      const offered = await Promise.race([
-        q.supportedModels(),
-        new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error("timed out")), MODEL_LIST_TIMEOUT_MS).unref();
-        }),
-      ]);
+      const offered = await this.ask((q) => q.supportedModels());
       for (const m of offered) this.modelEfforts.set(m.value, m.supportedEffortLevels ?? []);
       // The SDK also lists older versions, by full ID. Short names are the current models.
       const current = offered.filter((m) => !m.value.startsWith("claude-"));
@@ -383,10 +377,59 @@ export class ClaudeBridge {
       if (models.length > 0) this.models = models;
     } catch (err) {
       console.error(`[${this.tag}] Could not list models:`, (err as Error).message);
+    }
+    return this.models ?? FALLBACK_MODELS;
+  }
+
+  /** Whether the project has commands or skills of its own, without asking Claude. */
+  hasProjectCommands(): boolean {
+    return ["commands", "skills"].some((name) => fs.existsSync(path.join(this.workingDir, ".claude", name)));
+  }
+
+  /** The commands Claude knows here. `refresh` also finds those added since the last time. */
+  async listCommands({ refresh = false } = {}): Promise<ClaudeCommands> {
+    if (!this.commands || refresh) {
+      try {
+        this.setCommands(await this.ask((q) => q.supportedCommands()));
+      } catch (err) {
+        console.error(`[${this.tag}] Could not list Claude's commands:`, (err as Error).message);
+      }
+    }
+    return this.commands ?? new ClaudeCommands([]);
+  }
+
+  private setCommands(list: SlashCommand[]): void {
+    const before = JSON.stringify(this.commands?.from("project"));
+    this.commands = new ClaudeCommands(list);
+    if (JSON.stringify(this.commands.from("project")) !== before) this.onCommandsChanged?.(this.commands);
+  }
+
+  /** Ask Claude Code about itself, without a message and without running the project's hooks or MCP servers. */
+  private async ask<T>(question: (q: Query) => Promise<T>): Promise<T> {
+    const idle = (async function* () {
+      await new Promise(() => {}); // never sends anything
+    })() as AsyncIterable<never>;
+    const q = this.runQuery({
+      prompt: idle,
+      options: {
+        env: this.env,
+        cwd: this.workingDir,
+        settingSources: SETTING_SOURCES,
+        persistSession: false,
+        strictMcpConfig: true,
+        settings: { disableAllHooks: true },
+      },
+    });
+    try {
+      return await Promise.race([
+        question(q),
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("timed out")), ASK_TIMEOUT_MS).unref();
+        }),
+      ]);
     } finally {
       q.close();
     }
-    return this.models ?? FALLBACK_MODELS;
   }
 
   getSessionId(chatId: number): string | undefined {
@@ -630,6 +673,7 @@ export class ClaudeBridge {
           if (text.trim()) this.background?.onResult(chatId, text);
         },
         onRateLimit: (info) => this.warnAboutLimit(chatId, info),
+        onCommands: (commands) => this.setCommands(commands),
         onEnd: ({ crashed, hadBackgroundWork }) => {
           if (this.live.get(chatId) === session) this.live.delete(chatId);
           if (crashed && hadBackgroundWork) {

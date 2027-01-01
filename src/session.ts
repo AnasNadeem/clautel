@@ -8,6 +8,7 @@ import type {
   SDKRateLimitInfo,
   SDKResultMessage,
   SDKUserMessage,
+  SlashCommand,
   query,
 } from "@anthropic-ai/claude-agent-sdk";
 
@@ -55,6 +56,8 @@ export interface SessionEvents {
   /** Claude finished a turn nobody asked for: a cron job or a background task. */
   onBackgroundResult: (result: SDKResultMessage) => void;
   onRateLimit: (info: SDKRateLimitInfo) => void;
+  /** Claude's commands, at the start and when they change. */
+  onCommands: (commands: SlashCommand[]) => void;
   onEnd: (info: { crashed: boolean; hadBackgroundWork: boolean }) => void;
 }
 
@@ -95,6 +98,7 @@ export class LiveSession {
     this.wantedMode = this.currentMode = options.permissionMode ?? "default";
     this.query = runQuery({ prompt: this.inbox, options });
     void this.read();
+    this.query.supportedCommands().then(events.onCommands, () => {}); // fails if the process does
   }
 
   get backgroundTaskCount(): number {
@@ -232,6 +236,7 @@ export class LiveSession {
       this.currentMode = message.permissionMode;
     }
     if (message.type === "rate_limit_event") this.events.onRateLimit(message.rate_limit_info);
+    if (message.type === "system" && message.subtype === "commands_changed") this.events.onCommands(message.commands);
     if (message.type === "system" && message.subtype === "init") {
       this.recentIds.clear();
       for (const turn of this.pending) this.recentIds.add(turn.id);
